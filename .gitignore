@@ -1,0 +1,39 @@
+﻿# Local configuration and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.keystore
+secrets/
+credentials/
+
+# Python environments and generated files
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+
+# Node and Hardhat generated/dependency files
+node_modules/
+artifacts/
+cache/
+coverage/
+
+# Local databases and data-bearing backups
+instance/
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.bak
+*.backup
+
+# Local Hardhat node state and compiler cache
+.hardhat-local/

@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Local Event Ticketing</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <script defer src="{{ url_for('api.ethers_vendor') }}"></script>
+    <script defer src="{{ url_for('api.zxing_vendor') }}"></script>
+    <script defer src="{{ url_for('static', filename='app.js') }}"></script>
+  </head>
+  <body>
+    <main>
+      <header class="page-header">
+        <div>
+          <p class="eyebrow">Local Hardhat · Chain 31337</p>
+          <h1>Event tickets</h1>
+          <p>Event sale rules and ticket ownership are checked on the local blockchain.</p>
+        </div>
+        <button id="connect-wallet" type="button">Connect MetaMask</button>
+      </header>
+      <p id="wallet-status" class="muted">Wallet not connected</p>
+      <div id="message" class="message" role="status" aria-live="polite"></div>
+
+      <section class="panel">
+        <h2>Organizer: create an event</h2>
+        <p class="muted">The connected organizer wallet signs the event transaction and the off-chain display details.</p>
+        <form id="event-form" class="form-grid">
+          <label>Event ID (decimal)
+            <input id="event-id" inputmode="numeric" required pattern="0|[1-9][0-9]*">
+          </label>
+          <label>Ticket price (ETH)
+            <input id="event-price" inputmode="decimal" required placeholder="0.05">
+          </label>
+          <label>Maximum capacity
+            <input id="event-capacity" type="number" min="1" step="1" required>
+          </label>
+          <label>Title
+            <input id="event-title" maxlength="200" required>
+          </label>
+          <label>Date
+            <input id="event-date" type="date" required>
+          </label>
+          <label>Location
+            <input id="event-location" maxlength="200" required>
+          </label>
+          <label class="wide">Description
+            <textarea id="event-description" maxlength="5000" rows="3"></textarea>
+          </label>
+          <div class="wide button-row">
+            <button type="submit">Create event on-chain</button>
+            <button id="save-event-details" class="secondary" type="button">Retry saving event details</button>
+          </div>
+        </form>
+        <label class="hash-field">Event creation transaction hash
+          <input id="event-transaction-hash" autocomplete="off" placeholder="Filled after the transaction is mined">
+        </label>
+        <button id="withdraw-funds" class="secondary" type="button">Withdraw contract funds to organizer wallet</button>
+        <form id="staff-authorization-form" class="form-grid staff-admin-form">
+          <label>Staff wallet address
+            <input id="staff-address" autocomplete="off" placeholder="0x…" required>
+          </label>
+          <div class="button-row staff-admin-buttons">
+            <button id="authorize-staff" type="submit">Authorize staff wallet</button>
+            <button id="remove-staff" class="secondary" type="button">Remove authorization</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="panel" id="staff-scanner-panel">
+        <h2>Staff: scan and check in</h2>
+        <p class="muted">Sign in with the authorized staff wallet. Your wallet signs the check-in transaction; Flask never receives its private key.</p>
+        <div class="button-row">
+          <button id="staff-sign-in" type="button">Sign in with staff wallet</button>
+          <button id="staff-sign-out" class="secondary" type="button" disabled>Sign out</button>
+        </div>
+        <p id="staff-status" class="result" role="status" aria-live="polite">Staff is not signed in.</p>
+        <div class="button-row">
+          <button id="start-camera-scan" type="button" disabled>Start camera scanner</button>
+          <button id="stop-camera-scan" class="secondary" type="button" disabled>Stop camera</button>
+        </div>
+        <video id="staff-camera" class="staff-camera" playsinline muted hidden></video>
+        <p class="muted">If camera access is unavailable, paste the QR token manually:</p>
+        <form id="manual-qr-form" class="form-grid">
+          <label class="wide">QR token
+            <input id="manual-qr-token" autocomplete="off" required>
+          </label>
+          <div class="wide"><button id="manual-qr-submit" type="submit" disabled>Verify QR token</button></div>
+        </form>
+        <div id="staff-ticket-details" class="staff-ticket-details" aria-live="polite"></div>
+        <button id="confirm-check-in" type="button" hidden>Confirm on-chain check-in</button>
+      </section>
+
+      <section class="panel">
+        <h2>Buy tickets</h2>
+        <p class="muted">Choose an event and quantity. MetaMask pays the exact total in native ETH. Attendee details are not needed during purchase.</p>
+        <div class="form-grid">
+          <label>Event
+            <select id="event-select"><option value="">Loading events…</option></select>
+          </label>
+          <label>Quantity
+            <input id="quantity" type="number" min="1" step="1" value="1">
+          </label>
+          <div id="sale-info" class="sale-info wide">Select an event to read its price and remaining capacity.</div>
+          <div class="wide button-row">
+            <button id="buy-tickets" type="button">Pay and buy tickets</button>
+            <button id="refresh-events" class="secondary" type="button">Refresh events</button>
+          </div>
+        </div>
+        <label class="hash-field">Purchase transaction hash
+          <input id="purchase-transaction-hash" autocomplete="off" placeholder="Filled after MetaMask mines the purchase">
+        </label>
+        <button id="verify-purchase" class="secondary" type="button">Verify / retry recording this purchase</button>
+        <div id="purchase-result" class="result"></div>
+        <div id="claim-code-list" class="claim-code-list" aria-live="polite"></div>
+      </section>
+
+      <section class="panel">
+        <h2>Attendee: claim a ticket</h2>
+        <p class="muted">Enter the ticket ID and the private claim code shared by the purchaser. Your details stay in SQLite and are not written to the blockchain.</p>
+        <form id="claim-start-form" class="form-grid">
+          <label>Ticket ID
+            <input id="claim-ticket-id" inputmode="numeric" required>
+          </label>
+          <label>Claim authorization code
+            <input id="claim-code" autocomplete="off" required>
+          </label>
+          <label>Full name
+            <input id="attendee-name" maxlength="200" autocomplete="name" required>
+          </label>
+          <label>Email address
+            <input id="attendee-email" type="email" maxlength="254" autocomplete="email" required>
+          </label>
+          <div class="wide button-row">
+            <button id="request-otp" type="submit">Request verification code</button>
+          </div>
+        </form>
+        <form id="claim-otp-form" class="form-grid" hidden>
+          <label>Six-digit verification code
+            <input id="claim-otp" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required>
+          </label>
+          <div class="wide button-row">
+            <button id="verify-otp" type="submit">Verify and claim ticket</button>
+          </div>
+        </form>
+        <p id="claim-message" class="result" role="status" aria-live="polite"></p>
+        <div id="claimed-qr" class="claimed-qr"></div>
+      </section>
+
+      <section class="panel">
+        <h2>Events in SQLite</h2>
+        <ul id="event-list" class="event-list"><li>Loading…</li></ul>
+      </section>
+
+      <footer>Local development only. OTPs are printed in the Flask terminal. Do not expose this app publicly.</footer>
+    </main>
+  </body>
+</html>

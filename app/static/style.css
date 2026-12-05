@@ -1,0 +1,102 @@
+:root {
+  color-scheme: light;
+  font-family: Inter, "Segoe UI", sans-serif;
+  color: #17212b;
+  background: #f3f6f8;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+body { margin: 0; }
+
+main {
+  width: min(980px, calc(100% - 32px));
+  margin: 36px auto;
+}
+
+.page-header, .button-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.page-header { margin-bottom: 4px; }
+h1 { margin: 4px 0 8px; font-size: clamp(2rem, 5vw, 3rem); }
+h2 { margin-top: 0; }
+p { line-height: 1.5; }
+.eyebrow { margin: 0; color: #536c7f; font-size: .82rem; text-transform: uppercase; letter-spacing: .08em; }
+.muted { color: #536575; }
+
+.panel {
+  margin: 22px 0;
+  padding: 24px;
+  border: 1px solid #d8e0e6;
+  border-radius: 14px;
+  background: white;
+  box-shadow: 0 5px 18px #152b3a0a;
+}
+
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+label { display: grid; gap: 7px; font-size: .93rem; font-weight: 600; }
+.wide { grid-column: 1 / -1; }
+input, select, textarea {
+  width: 100%;
+  padding: 11px 12px;
+  border: 1px solid #c7d2da;
+  border-radius: 8px;
+  background: white;
+  color: inherit;
+  font: inherit;
+}
+input:focus, select:focus, textarea:focus { outline: 2px solid #77a9d2; border-color: #4380b1; }
+
+button {
+  padding: 11px 16px;
+  border: 0;
+  border-radius: 8px;
+  background: #155e75;
+  color: white;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+button:hover { background: #10495b; }
+button.secondary { border: 1px solid #b9c7d0; background: #f4f7f9; color: #223846; }
+button:disabled { cursor: wait; opacity: .55; }
+
+.message, .result, .sale-info { min-height: 1.4em; margin: 12px 0; }
+.message[data-kind="error"] { color: #a4262c; }
+.message[data-kind="success"] { color: #176b45; }
+.hash-field { margin-top: 16px; }
+.event-list { padding-left: 20px; }
+.event-list li { margin: 9px 0; }
+.claim-code-list { margin-top: 14px; }
+.claim-code-line { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 10px 0; }
+.claim-code-line code { overflow-wrap: anywhere; padding: 6px; background: #f1f5f7; border-radius: 5px; }
+.claimed-qr { display: flex; align-items: flex-start; gap: 14px; flex-direction: column; margin-top: 14px; }
+.claimed-qr img { border: 1px solid #d8e0e6; border-radius: 8px; background: white; }
+.claimed-qr a { color: #155e75; }
+.private-qr-token { display: block; max-width: min(100%, 560px); margin-top: 8px; overflow-wrap: anywhere; }
+.staff-admin-form { margin-top: 18px; align-items: end; }
+.staff-admin-buttons { justify-content: flex-start; }
+.staff-camera { display: block; width: min(100%, 560px); margin: 14px 0; border-radius: 10px; background: #101820; }
+.staff-ticket-details { margin: 16px 0; padding: 14px; border-radius: 8px; background: #f1f5f7; }
+.staff-ticket-details:empty { display: none; }
+.staff-ticket-details p { margin: 4px 0; }
+footer { padding: 12px 4px 30px; color: #637582; font-size: .9rem; }
+
+@media (max-width: 640px) {
+  main { margin-top: 18px; }
+  .page-header { align-items: flex-start; flex-direction: column; }
+  .form-grid { grid-template-columns: 1fr; }
+  .wide { grid-column: auto; }
+  .button-row { align-items: stretch; flex-direction: column; }
+  .panel { padding: 18px; }
+}
