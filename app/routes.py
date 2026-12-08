@@ -280,11 +280,27 @@ def public_config():
 
 @api.get("/events")
 def list_events():
-    rows = get_db().execute(
+    db = get_db()
+    try:
+        chain_event_ids = read_event_ids_from_chain(
+            current_app.config["BLOCKCHAIN_RPC_URL"],
+            current_app.config["TICKETING_CONTRACT_ADDRESS"],
+            current_app.config["BLOCKCHAIN_CHAIN_ID"],
+        )
+    except (BlockchainUnavailable, WrongChainError) as error:
+        return transaction_error_response(error)
+
+    rows = db.execute(
         "SELECT event_id, title, description, event_date, location, created_at "
         "FROM events ORDER BY event_date, event_id"
     ).fetchall()
-    return jsonify([row_to_dict(row) for row in rows])
+    metadata_by_id = {row["event_id"]: row for row in rows}
+    if not set(chain_event_ids).issubset(metadata_by_id):
+        return jsonify(error="On-chain event metadata is missing from SQLite"), 409
+    active_ids = set(chain_event_ids)
+    return jsonify(
+        [row_to_dict(row) for row in rows if row["event_id"] in active_ids]
+    )
 
 
 @api.get("/events/<event_id>")
@@ -298,8 +314,20 @@ def get_event(event_id):
         "FROM events WHERE event_id = ?",
         (str(numeric_id),),
     ).fetchone()
+
+    try:
+        sale = read_event_purchase_info(
+            numeric_id,
+            current_app.config["BLOCKCHAIN_RPC_URL"],
+            current_app.config["TICKETING_CONTRACT_ADDRESS"],
+            current_app.config["BLOCKCHAIN_CHAIN_ID"],
+        )
+    except (BlockchainUnavailable, WrongChainError) as error:
+        return transaction_error_response(error)
+    if sale is None:
+        return jsonify(error="Event not found on the configured contract"), 404
     if row is None:
-        return jsonify(error="Event not found"), 404
+        return jsonify(error="On-chain event metadata is missing from SQLite"), 409
     return jsonify(row_to_dict(row))
 
 
@@ -308,12 +336,6 @@ def event_purchase_info(event_id):
     numeric_id = parse_id(event_id)
     if numeric_id is None:
         return jsonify(error="Event ID must be a decimal uint256"), 400
-
-    event = get_db().execute(
-        "SELECT event_id FROM events WHERE event_id = ?", (str(numeric_id),)
-    ).fetchone()
-    if event is None:
-        return jsonify(error="Event not found"), 404
 
     try:
         sale = read_event_purchase_info(
@@ -326,6 +348,11 @@ def event_purchase_info(event_id):
         return transaction_error_response(error)
     if sale is None:
         return jsonify(error="Event is not present on the configured contract"), 404
+    event = get_db().execute(
+        "SELECT event_id FROM events WHERE event_id = ?", (str(numeric_id),)
+    ).fetchone()
+    if event is None:
+        return jsonify(error="On-chain event metadata is missing from SQLite"), 409
     return jsonify(event_id=str(numeric_id), **sale)
 
 
@@ -1026,8 +1053,8 @@ def organizer_list_events():
     ).fetchall()
     metadata_by_id = {row["event_id"]: row for row in rows}
     chain_ids = set(chain_event_ids)
-    if set(metadata_by_id) != chain_ids:
-        return jsonify(error="SQLite event metadata does not match contract events"), 409
+    if not chain_ids.issubset(metadata_by_id):
+        return jsonify(error="On-chain event metadata is missing from SQLite"), 409
 
     result = []
     for event_id in chain_event_ids:
@@ -1111,6 +1138,14 @@ def organizer_event_check_in_history(event_id):
         return jsonify(error="Event not found"), 404
 
     try:
+        sale = read_event_purchase_info(
+            numeric_id,
+            current_app.config["BLOCKCHAIN_RPC_URL"],
+            current_app.config["TICKETING_CONTRACT_ADDRESS"],
+            current_app.config["BLOCKCHAIN_CHAIN_ID"],
+        )
+        if sale is None:
+            return jsonify(error="Event is not present on the configured contract"), 404
         check_ins = read_check_in_history_from_chain(
             current_app.config["BLOCKCHAIN_RPC_URL"],
             current_app.config["TICKETING_CONTRACT_ADDRESS"],
@@ -1130,8 +1165,24 @@ def organizer_revenue_data(event_id=None):
     db = get_db()
     configured_chain_id = current_app.config["BLOCKCHAIN_CHAIN_ID"]
     configured_contract = current_app.config["TICKETING_CONTRACT_ADDRESS"].lower()
+    try:
+        chain_event_ids = read_event_ids_from_chain(
+            current_app.config["BLOCKCHAIN_RPC_URL"],
+            current_app.config["TICKETING_CONTRACT_ADDRESS"],
+            configured_chain_id,
+        )
+    except (BlockchainUnavailable, WrongChainError) as error:
+        return None, transaction_error_response(error)
+
     events = db.execute("SELECT event_id, title FROM events ORDER BY event_id").fetchall()
-    event_titles = {row["event_id"]: row["title"] for row in events}
+    all_event_titles = {row["event_id"]: row["title"] for row in events}
+    chain_ids = set(chain_event_ids)
+    if not chain_ids.issubset(all_event_titles):
+        return None, (jsonify(error="On-chain event metadata is missing from SQLite"), 409)
+    event_titles = {
+        event_id: all_event_titles[event_id]
+        for event_id in chain_event_ids
+    }
     if event_id is not None and event_id not in event_titles:
         return None, (jsonify(error="Event not found"), 404)
 
@@ -1151,6 +1202,7 @@ def organizer_revenue_data(event_id=None):
         parameters = (event_id,)
     query += " ORDER BY event_id, transaction_hash"
     purchases = db.execute(query, parameters).fetchall()
+    excluded_historical_purchase_count = 0
 
     def inconsistent(reason, purchase_event_id):
         # Log only the type of inconsistency and event ID; never log wallet or attendee data.
@@ -1166,8 +1218,18 @@ def organizer_revenue_data(event_id=None):
 
     for purchase in purchases:
         purchase_event_id = purchase["event_id"]
+        if (
+            not isinstance(purchase_event_id, str)
+            or not re.fullmatch(r"0|[1-9][0-9]*", purchase_event_id)
+            or int(purchase_event_id) > UINT256_MAX
+        ):
+            return inconsistent("invalid event ID", purchase_event_id)
+        if purchase_event_id not in chain_ids:
+            # Historical records stay in SQLite but are not revenue for this deployment.
+            excluded_historical_purchase_count += 1
+            continue
         if purchase_event_id not in totals:
-            return inconsistent("event metadata missing", purchase_event_id)
+            return inconsistent("purchase does not belong to the requested event", purchase_event_id)
         if (
             not isinstance(purchase["transaction_hash"], str)
             or not TRANSACTION_HASH.fullmatch(purchase["transaction_hash"])
@@ -1234,6 +1296,10 @@ def organizer_revenue_data(event_id=None):
         "total_gross_revenue_wei": str(total_gross_revenue_wei),
         "total_paid_tickets": total_paid_tickets,
         "total_verified_purchases": total_verified_purchases,
+        "excluded_historical_purchase_count": excluded_historical_purchase_count,
+        "historical_purchase_exclusion_note": (
+            "Purchases for event IDs absent from the current contract are excluded."
+        ),
         "events": breakdown,
     }, None
 

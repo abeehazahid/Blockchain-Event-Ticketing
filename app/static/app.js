@@ -543,7 +543,14 @@ async function loadOrganizerRevenue() {
       .forEach((value) => makeCell(row, value));
     body.append(row);
   });
-  setState("revenue-state", report.events?.length ? "Revenue reflects verified purchases only." : "No verified purchases yet.");
+  const excludedHistoricalCount = Number(report.excluded_historical_purchase_count || 0);
+  const historicalNote = excludedHistoricalCount > 0
+    ? ` Excluded ${formatCount(excludedHistoricalCount)} historical purchase record(s) for events absent from the current contract.`
+    : "";
+  setState(
+    "revenue-state",
+    `${report.events?.length ? "Revenue reflects verified purchases only." : "No verified purchases yet."}${historicalNote}`
+  );
   return report;
 }
 

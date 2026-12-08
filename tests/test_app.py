@@ -115,7 +115,8 @@ class FlaskBackendTests(unittest.TestCase):
             self.assertIn("claim_code_hash", columns)
             self.assertIn("qr_token_hash", columns)
 
-    def test_database_accepts_full_uint256_ids_as_decimal_text(self):
+    @patch("app.routes.read_event_purchase_info")
+    def test_database_accepts_full_uint256_ids_as_decimal_text(self, read_sale):
         largest_uint256 = str(2**256 - 1)
         with self.app.app_context():
             db = get_db()
@@ -125,6 +126,7 @@ class FlaskBackendTests(unittest.TestCase):
             )
             db.commit()
 
+        read_sale.return_value = {"tickets_sold": "0"}
         response = self.client.get(f"/events/{largest_uint256}")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json["event_id"], largest_uint256)
@@ -145,12 +147,27 @@ class FlaskBackendTests(unittest.TestCase):
                     ("1002", "missing", PURCHASER),
                 )
 
-    def test_event_list_and_details(self):
+    @patch("app.routes.read_event_purchase_info")
+    @patch("app.routes.read_event_ids_from_chain", return_value=["101"])
+    def test_event_list_and_details(self, _read_ids, read_sale):
         self.add_event()
+        read_sale.side_effect = lambda event_id, *_args: (
+            {"tickets_sold": "0"} if event_id == 101 else None
+        )
         self.assertEqual(self.client.get("/events").json[0]["title"], "Campus Concert")
         self.assertEqual(self.client.get("/events/101").json["location"], "Main Hall")
         self.assertEqual(self.client.get("/events/999").status_code, 404)
         self.assertEqual(self.client.get("/events/not-a-number").status_code, 400)
+
+    @patch("app.routes.read_event_purchase_info", return_value={"tickets_sold": "0"})
+    def test_active_event_without_sqlite_metadata_is_not_presented_as_valid(self, _read_sale):
+        details = self.client.get("/events/101")
+        purchase_info = self.client.get("/events/101/purchase-info")
+        for response in (details, purchase_info):
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(
+                response.json["error"], "On-chain event metadata is missing from SQLite"
+            )
 
     @patch("app.routes.read_event_purchase_info")
     def test_event_purchase_info_comes_from_the_contract(self, read_info):
@@ -177,6 +194,18 @@ class FlaskBackendTests(unittest.TestCase):
         self.assertTrue(response.json["attendee_claimed"])
         self.assertNotIn("attendee_name", response.json)
         self.assertNotIn("attendee_email", response.json)
+
+    @patch("app.routes.read_ticket_from_chain", return_value=None)
+    def test_historical_ticket_record_is_preserved_but_not_validated_by_current_chain(self, _read_ticket):
+        self.add_event_and_ticket()
+        response = self.client.get("/tickets/1001")
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.json["error"], "Ticket not found on the blockchain")
+        with self.app.app_context():
+            ticket = get_db().execute(
+                "SELECT ticket_id, attendee_name FROM tickets WHERE ticket_id = '1001'"
+            ).fetchone()
+            self.assertEqual(tuple(ticket), ("1001", "Alex Student"))
 
     def test_root_page_and_local_ethers_asset_are_available(self):
         page = self.client.get("/")
@@ -704,6 +733,43 @@ class FlaskBackendTests(unittest.TestCase):
         self.assertNotIn("claim_code_hash", str(response.json))
         self.assertNotIn("qr_token_hash", str(response.json))
 
+    def test_organizer_and_public_event_lists_preserve_but_hide_historical_events(self):
+        self.add_event()
+        self.add_second_event()
+        owner, token = self.organizer_api_login()
+        sale = {
+            "ticket_price_wei": "1", "max_capacity": "5",
+            "tickets_sold": "0", "tickets_available": "5",
+        }
+        with (
+            patch("app.routes.read_organizer_from_chain", return_value=owner.address),
+            patch("app.routes.read_event_ids_from_chain", return_value=["202"]),
+            patch("app.routes.read_event_purchase_info", return_value=sale),
+        ):
+            public = self.client.get("/events")
+            organizer = self.client.get(
+                "/api/organizer/events", headers=self.organizer_headers(token)
+            )
+        self.assertEqual([row["event_id"] for row in public.json], ["202"])
+        self.assertEqual([row["event_id"] for row in organizer.json], ["202"])
+        with self.app.app_context():
+            self.assertEqual(
+                get_db().execute("SELECT count(*) FROM events WHERE event_id = '101'").fetchone()[0],
+                1,
+            )
+
+    def test_active_chain_event_without_sqlite_metadata_returns_clear_error(self):
+        owner, token = self.organizer_api_login()
+        with (
+            patch("app.routes.read_organizer_from_chain", return_value=owner.address),
+            patch("app.routes.read_event_ids_from_chain", return_value=["101"]),
+        ):
+            response = self.client.get(
+                "/api/organizer/events", headers=self.organizer_headers(token)
+            )
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json["error"], "On-chain event metadata is missing from SQLite")
+
     def test_organizer_event_list_fails_safely_on_chain_or_metadata_mismatch(self):
         self.add_event()
         owner, token = self.organizer_api_login()
@@ -718,7 +784,7 @@ class FlaskBackendTests(unittest.TestCase):
 
         with (
             patch("app.routes.read_organizer_from_chain", return_value=owner.address),
-            patch("app.routes.read_event_ids_from_chain", return_value=[]),
+            patch("app.routes.read_event_ids_from_chain", return_value=["999"]),
         ):
             mismatch = self.client.get(
                 "/api/organizer/events", headers=self.organizer_headers(token)
@@ -907,8 +973,16 @@ class FlaskBackendTests(unittest.TestCase):
             )
             db.commit()
 
-    def request_organizer_revenue(self, owner, token, path):
-        with patch("app.routes.read_organizer_from_chain", return_value=owner.address):
+    def request_organizer_revenue(self, owner, token, path, chain_event_ids=None):
+        if chain_event_ids is None:
+            with self.app.app_context():
+                chain_event_ids = [
+                    row[0] for row in get_db().execute("SELECT event_id FROM events")
+                ]
+        with (
+            patch("app.routes.read_organizer_from_chain", return_value=owner.address),
+            patch("app.routes.read_event_ids_from_chain", return_value=chain_event_ids),
+        ):
             return self.client.get(path, headers=self.organizer_headers(token))
 
     def test_organizer_revenue_rejects_missing_invalid_expired_staff_and_buyer_access(self):
@@ -971,6 +1045,10 @@ class FlaskBackendTests(unittest.TestCase):
                 "total_gross_revenue_wei": str(2 * large_wei + 17),
                 "total_paid_tickets": 4,
                 "total_verified_purchases": 3,
+                "excluded_historical_purchase_count": 0,
+                "historical_purchase_exclusion_note": (
+                    "Purchases for event IDs absent from the current contract are excluded."
+                ),
                 "events": [
                     {
                         "event_id": "101",
@@ -1069,6 +1147,42 @@ class FlaskBackendTests(unittest.TestCase):
             owner, token, "/api/organizer/events/101/revenue"
         )
         self.assertEqual(bad_quantity.status_code, 409)
+
+    def test_revenue_excludes_historical_purchase_and_reports_exclusion(self):
+        self.add_event()
+        self.add_second_event()
+        self.add_verified_purchase("101", 41, 1, 100)
+        self.add_verified_purchase("202", 42, 2, 250)
+        owner, token = self.organizer_api_login()
+        response = self.request_organizer_revenue(
+            owner, token, "/api/organizer/revenue", chain_event_ids=["202"]
+        )
+        self.assertEqual(
+            response.status_code, 200, response.json
+        )
+        self.assertEqual(response.json["total_gross_revenue_wei"], "250")
+        self.assertEqual(response.json["total_paid_tickets"], 2)
+        self.assertEqual(response.json["total_verified_purchases"], 1)
+        self.assertEqual(response.json["excluded_historical_purchase_count"], 1)
+        self.assertIn("absent from the current contract", response.json["historical_purchase_exclusion_note"])
+        self.assertEqual([row["event_id"] for row in response.json["events"]], ["202"])
+
+        event_revenue = self.request_organizer_revenue(
+            owner, token, "/api/organizer/events/202/revenue", chain_event_ids=["202"]
+        )
+        self.assertEqual(event_revenue.status_code, 200, event_revenue.json)
+        self.assertEqual(event_revenue.json["gross_revenue_wei"], "250")
+        self.assertEqual(event_revenue.json["paid_ticket_quantity"], 2)
+        self.assertEqual(event_revenue.json["verified_purchase_count"], 1)
+        self.assertEqual(
+            self.request_organizer_revenue(
+                owner, token, "/api/organizer/events/101/revenue", chain_event_ids=["202"]
+            ).status_code,
+            404,
+        )
+
+        with self.app.app_context():
+            self.assertEqual(get_db().execute("SELECT count(*) FROM purchase_transactions").fetchone()[0], 2)
 
     def test_organizer_staff_roster_requires_organizer_session(self):
         self.assertEqual(self.client.get("/api/organizer/staff").status_code, 401)
@@ -1202,6 +1316,10 @@ class FlaskBackendTests(unittest.TestCase):
         }
         with (
             patch("app.routes.read_organizer_from_chain", return_value=owner.address),
+            patch(
+                "app.routes.read_event_purchase_info",
+                return_value={"tickets_available": "5"},
+            ),
             patch("app.routes.read_check_in_history_from_chain", return_value=[record]) as history,
         ):
             all_events = self.client.get(
@@ -1736,6 +1854,22 @@ class FlaskBackendTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 404)
         self.assertNotIn(token, str(response.json))
+
+    @patch("app.routes.read_event_purchase_info", return_value=None)
+    @patch("app.routes.read_ticket_from_chain", return_value=None)
+    @patch("app.routes.is_staff_authorized", return_value=True)
+    def test_stale_ticket_qr_is_rejected_even_when_sqlite_record_exists(
+        self, _authorized, _read_ticket, _read_event
+    ):
+        token = self.add_claimed_qr_ticket()
+        _wallet, _challenge, login = self.sign_in_staff()
+        response = self.client.post(
+            "/api/staff/scan",
+            headers=self.staff_headers(login.json["session_token"]),
+            json={"qr_token": token},
+        )
+        self.assertEqual(response.status_code, 404)
+        self.assertNotIn("valid", response.json)
 
     @patch("app.routes.is_staff_authorized", return_value=True)
     def test_unclaimed_ticket_with_qr_hash_is_rejected(self, _authorized):
