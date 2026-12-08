@@ -105,8 +105,10 @@ class FlaskBackendTests(unittest.TestCase):
             self.assertTrue({
                 "events", "tickets", "purchase_transactions", "otp_challenges",
                 "staff_auth_challenges", "staff_sessions",
+                "organizer_auth_challenges", "organizer_sessions",
             }.issubset(names))
             self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 4)
             columns = {row[1]: row for row in db.execute("PRAGMA table_info(tickets)")}
             self.assertEqual(columns["attendee_name"][3], 0)
             self.assertEqual(columns["attendee_email"][3], 0)
@@ -604,6 +606,1053 @@ class FlaskBackendTests(unittest.TestCase):
     def staff_headers(session_token):
         return {"Authorization": f"Bearer {session_token}"}
 
+    def organizer_challenge_and_signature(self, account=None):
+        account = account or Account.create()
+        challenge = self.client.post("/api/organizer/challenge", json={}).json
+        signature = Account.sign_message(
+            encode_defunct(text=challenge["message"]), account.key
+        ).signature.hex()
+        return account, challenge, signature
+
+    def sign_in_organizer(self, account=None, owner=None, extra_data=None):
+        account, challenge, signature = self.organizer_challenge_and_signature(account)
+        data = {"challenge": challenge["challenge"], "signature": signature}
+        if extra_data:
+            data.update(extra_data)
+        with patch(
+            "app.routes.read_organizer_from_chain",
+            return_value=owner or account.address,
+        ):
+            response = self.client.post("/api/organizer/verify-wallet", json=data)
+        return account, challenge, signature, response
+
+    @staticmethod
+    def organizer_headers(session_token):
+        return {"Authorization": f"Bearer {session_token}"}
+
+    def organizer_api_login(self):
+        owner = Account.create()
+        _account, _challenge, _signature, login = self.sign_in_organizer(
+            account=owner, owner=owner.address
+        )
+        self.assertEqual(login.status_code, 200, login.json)
+        return owner, login.json["session_token"]
+
+    def test_organizer_event_list_rejects_missing_invalid_and_expired_sessions(self):
+        self.assertEqual(self.client.get("/api/organizer/events").status_code, 401)
+        invalid = self.client.get(
+            "/api/organizer/events",
+            headers=self.organizer_headers("not-an-organizer-session"),
+        )
+        self.assertEqual(invalid.status_code, 401)
+
+        expired_token = "expired-event-list-token"
+        with self.app.app_context():
+            db = get_db()
+            db.execute(
+                "INSERT INTO organizer_sessions (token_hash, wallet_address, expires_at, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (
+                    hashlib.sha256(expired_token.encode()).hexdigest(),
+                    PURCHASER,
+                    int(time.time()) - 1,
+                    int(time.time()) - 601,
+                ),
+            )
+            db.commit()
+        expired = self.client.get(
+            "/api/organizer/events", headers=self.organizer_headers(expired_token)
+        )
+        self.assertEqual(expired.status_code, 401)
+
+    def test_organizer_event_list_returns_contract_events_and_public_metadata(self):
+        self.add_event()
+        owner, token = self.organizer_api_login()
+        sale = {
+            "ticket_price_wei": "25000000000000000",
+            "max_capacity": "40",
+            "tickets_sold": "12",
+            "tickets_available": "28",
+        }
+        with (
+            patch("app.routes.read_organizer_from_chain", return_value=owner.address),
+            patch("app.routes.read_event_ids_from_chain", return_value=["101"]),
+            patch("app.routes.read_event_purchase_info", return_value=sale),
+        ):
+            response = self.client.get(
+                "/api/organizer/events", headers=self.organizer_headers(token)
+            )
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(
+            response.json,
+            [
+                {
+                    "event_id": "101",
+                    "title": "Campus Concert",
+                    "description": "Music on campus",
+                    "event_date": "2026-12-20",
+                    "location": "Main Hall",
+                    "ticket_price_wei": "25000000000000000",
+                    "maximum_capacity": "40",
+                    "tickets_sold": "12",
+                    "remaining_capacity": "28",
+                }
+            ],
+        )
+        self.assertNotIn("attendee_name", str(response.json))
+        self.assertNotIn("attendee_email", str(response.json))
+        self.assertNotIn("claim_code_hash", str(response.json))
+        self.assertNotIn("qr_token_hash", str(response.json))
+
+    def test_organizer_event_list_fails_safely_on_chain_or_metadata_mismatch(self):
+        self.add_event()
+        owner, token = self.organizer_api_login()
+        with (
+            patch("app.routes.read_organizer_from_chain", return_value=owner.address),
+            patch("app.routes.read_event_ids_from_chain", side_effect=BlockchainUnavailable("offline")),
+        ):
+            unavailable = self.client.get(
+                "/api/organizer/events", headers=self.organizer_headers(token)
+            )
+        self.assertEqual(unavailable.status_code, 503)
+
+        with (
+            patch("app.routes.read_organizer_from_chain", return_value=owner.address),
+            patch("app.routes.read_event_ids_from_chain", return_value=[]),
+        ):
+            mismatch = self.client.get(
+                "/api/organizer/events", headers=self.organizer_headers(token)
+            )
+        self.assertEqual(mismatch.status_code, 409)
+
+    def test_organizer_event_edit_requires_session(self):
+        self.add_event()
+        response = self.client.patch(
+            "/api/organizer/events/101", json={"title": "Updated title"}
+        )
+        self.assertEqual(response.status_code, 401)
+
+    def test_organizer_event_edit_updates_only_offchain_display_fields(self):
+        self.add_event()
+        owner, token = self.organizer_api_login()
+        with (
+            patch("app.routes.read_organizer_from_chain", return_value=owner.address),
+            patch(
+                "app.routes.read_event_purchase_info",
+                return_value={"ticket_price_wei": "1", "max_capacity": "5", "tickets_sold": "0", "tickets_available": "5"},
+            ) as read_sale,
+        ):
+            response = self.client.patch(
+                "/api/organizer/events/101",
+                headers=self.organizer_headers(token),
+                json={
+                    "title": "Updated Concert",
+                    "description": "New details",
+                    "event_date": "2027-01-10",
+                    "location": "Auditorium",
+                },
+            )
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(
+            response.json["event"],
+            {
+                "event_id": "101",
+                "title": "Updated Concert",
+                "description": "New details",
+                "event_date": "2027-01-10",
+                "location": "Auditorium",
+            },
+        )
+        read_sale.assert_called_once()
+        with self.app.app_context():
+            row = get_db().execute(
+                "SELECT title, description, event_date, location FROM events WHERE event_id = '101'"
+            ).fetchone()
+            self.assertEqual(tuple(row), ("Updated Concert", "New details", "2027-01-10", "Auditorium"))
+
+    def test_organizer_event_edit_rejects_missing_event_and_bad_payloads(self):
+        self.add_event()
+        owner, token = self.organizer_api_login()
+        headers = self.organizer_headers(token)
+        with patch("app.routes.read_organizer_from_chain", return_value=owner.address):
+            missing = self.client.patch(
+                "/api/organizer/events/999", headers=headers, json={"title": "New title"}
+            )
+            self.assertEqual(missing.status_code, 404)
+
+            bad_payloads = [
+                {},
+                {"title": "   "},
+                {"title": ""},
+                {"event_date": "not-a-date"},
+                {"location": "  "},
+                {"title": "Valid", "unexpected": "field"},
+                {"ticket_price_wei": "1"},
+                {"maximum_capacity": 10},
+                {"tickets_sold": 0},
+            ]
+            for payload in bad_payloads:
+                with self.subTest(payload=payload):
+                    response = self.client.patch(
+                        "/api/organizer/events/101", headers=headers, json=payload
+                    )
+                    self.assertEqual(response.status_code, 400)
+
+            malformed = self.client.patch(
+                "/api/organizer/events/101",
+                headers={**headers, "Content-Type": "application/json"},
+                data="{not json",
+            )
+            self.assertEqual(malformed.status_code, 400)
+
+            invalid_id = self.client.patch(
+                "/api/organizer/events/not-an-id", headers=headers, json={"title": "Valid"}
+            )
+            self.assertEqual(invalid_id.status_code, 400)
+
+    def test_organizer_event_edit_requires_matching_onchain_event(self):
+        self.add_event()
+        owner, token = self.organizer_api_login()
+        headers = self.organizer_headers(token)
+        with (
+            patch("app.routes.read_organizer_from_chain", return_value=owner.address),
+            patch("app.routes.read_event_purchase_info", return_value=None),
+        ):
+            missing_on_chain = self.client.patch(
+                "/api/organizer/events/101", headers=headers, json={"title": "Changed"}
+            )
+        self.assertEqual(missing_on_chain.status_code, 409)
+
+        with (
+            patch("app.routes.read_organizer_from_chain", return_value=owner.address),
+            patch(
+                "app.routes.read_event_purchase_info",
+                side_effect=BlockchainUnavailable("offline"),
+            ),
+        ):
+            unavailable = self.client.patch(
+                "/api/organizer/events/101", headers=headers, json={"title": "Changed"}
+            )
+        self.assertEqual(unavailable.status_code, 503)
+
+        with self.app.app_context():
+            title = get_db().execute(
+                "SELECT title FROM events WHERE event_id = '101'"
+            ).fetchone()[0]
+        self.assertEqual(title, "Campus Concert")
+
+    def test_buyer_and_staff_credentials_cannot_access_organizer_event_apis(self):
+        self.add_event()
+        buyer_attempt = self.client.get(
+            "/api/organizer/events?wallet_address=" + PURCHASER
+        )
+        self.assertEqual(buyer_attempt.status_code, 401)
+
+        staff_wallet, _challenge, staff_login = self.sign_in_staff()
+        self.assertEqual(staff_login.status_code, 200)
+        staff_token = staff_login.json["session_token"]
+        for method, path, kwargs in [
+            (self.client.get, "/api/organizer/events", {}),
+            (self.client.patch, "/api/organizer/events/101", {"json": {"title": "Nope"}}),
+        ]:
+            with self.subTest(path=path):
+                response = method(
+                    path, headers=self.organizer_headers(staff_token), **kwargs
+                )
+                self.assertEqual(response.status_code, 401)
+
+    def add_report_ticket(
+        self, ticket_id, event_id="101", *, claim_status="unclaimed",
+        attendee_name=None, attendee_email=None, check_in_status="unknown",
+        claim_code_hash=None, qr_token_hash=None,
+    ):
+        with self.app.app_context():
+            db = get_db()
+            db.execute(
+                "INSERT INTO tickets (ticket_id, event_id, purchaser_wallet_address, "
+                "attendee_name, attendee_email, claim_status, check_in_status, "
+                "claim_code_hash, qr_token_hash, ticket_source) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'legacy')",
+                (
+                    str(ticket_id), str(event_id), PURCHASER, attendee_name,
+                    attendee_email, claim_status, check_in_status,
+                    claim_code_hash, qr_token_hash,
+                ),
+            )
+            db.commit()
+
+    def add_verified_purchase(self, event_id, transaction_number, quantity, total_paid_wei):
+        transaction_hash = "0x" + f"{transaction_number:064x}"
+        ticket_ids = tuple(str(transaction_number * 100 + index) for index in range(quantity))
+        purchase = verified_purchase(ticket_ids=ticket_ids, transaction_hash=transaction_hash)
+        purchase.update(
+            event_id=str(event_id),
+            quantity=quantity,
+            total_paid_wei=str(total_paid_wei),
+        )
+        with patch("app.routes.verify_purchase_transaction", return_value=purchase):
+            response = self.client.post(
+                "/api/purchases/verify", json={"transaction_hash": transaction_hash}
+            )
+        self.assertEqual(response.status_code, 201, response.json)
+        return transaction_hash, ticket_ids
+
+    def add_second_event(self):
+        with self.app.app_context():
+            db = get_db()
+            db.execute(
+                "INSERT INTO events (event_id, title, description, event_date, location) "
+                "VALUES (?, ?, ?, ?, ?)",
+                ("202", "Second event", "Details", "2026-12-21", "Other Hall"),
+            )
+            db.commit()
+
+    def request_organizer_revenue(self, owner, token, path):
+        with patch("app.routes.read_organizer_from_chain", return_value=owner.address):
+            return self.client.get(path, headers=self.organizer_headers(token))
+
+    def test_organizer_revenue_rejects_missing_invalid_expired_staff_and_buyer_access(self):
+        self.add_event()
+        paths = ["/api/organizer/revenue", "/api/organizer/events/101/revenue"]
+        for path in paths:
+            self.assertEqual(self.client.get(path).status_code, 401)
+            self.assertEqual(
+                self.client.get(
+                    path, headers=self.organizer_headers("invalid-revenue-token")
+                ).status_code,
+                401,
+            )
+
+        expired_token = "expired-revenue-token"
+        with self.app.app_context():
+            db = get_db()
+            db.execute(
+                "INSERT INTO organizer_sessions (token_hash, wallet_address, expires_at, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (hashlib.sha256(expired_token.encode()).hexdigest(), PURCHASER,
+                 int(time.time()) - 1, int(time.time()) - 601),
+            )
+            db.commit()
+        for path in paths:
+            self.assertEqual(
+                self.client.get(path, headers=self.organizer_headers(expired_token)).status_code,
+                401,
+            )
+
+        for path in paths:
+            self.assertEqual(
+                self.client.get(path + "?wallet_address=" + PURCHASER).status_code, 401
+            )
+        _staff, _challenge, staff_login = self.sign_in_staff()
+        self.assertEqual(staff_login.status_code, 200)
+        staff_token = staff_login.json["session_token"]
+        for path in paths:
+            self.assertEqual(
+                self.client.get(path, headers=self.organizer_headers(staff_token)).status_code,
+                401,
+            )
+
+    def test_organizer_revenue_aggregates_verified_purchases_exactly_and_excludes_complimentary(self):
+        self.add_event()
+        self.add_second_event()
+        large_wei = 2**255 + 123456789
+        self.add_verified_purchase("101", 11, 2, large_wei)
+        self.add_verified_purchase("101", 12, 1, 17)
+        self.add_verified_purchase("202", 13, 1, large_wei)
+        # Complimentary tickets have no purchase transaction and must not count.
+        self.add_report_ticket("9991", "101")
+        owner, token = self.organizer_api_login()
+
+        response = self.request_organizer_revenue(owner, token, "/api/organizer/revenue")
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(
+            response.json,
+            {
+                "total_gross_revenue_wei": str(2 * large_wei + 17),
+                "total_paid_tickets": 4,
+                "total_verified_purchases": 3,
+                "events": [
+                    {
+                        "event_id": "101",
+                        "event_title": "Campus Concert",
+                        "gross_revenue_wei": str(large_wei + 17),
+                        "paid_ticket_quantity": 3,
+                        "verified_purchase_count": 2,
+                    },
+                    {
+                        "event_id": "202",
+                        "event_title": "Second event",
+                        "gross_revenue_wei": str(large_wei),
+                        "paid_ticket_quantity": 1,
+                        "verified_purchase_count": 1,
+                    },
+                ],
+            },
+        )
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+
+        event_response = self.request_organizer_revenue(
+            owner, token, "/api/organizer/events/101/revenue"
+        )
+        self.assertEqual(event_response.status_code, 200, event_response.json)
+        self.assertEqual(
+            event_response.json,
+            {
+                "event_id": "101",
+                "event_title": "Campus Concert",
+                "gross_revenue_wei": str(large_wei + 17),
+                "paid_ticket_quantity": 3,
+                "verified_purchase_count": 2,
+            },
+        )
+
+        # Attendee data and authorization secrets never appear in financial reports.
+        with self.app.app_context():
+            db = get_db()
+            db.execute(
+                "UPDATE tickets SET attendee_name = 'Private Attendee', "
+                "attendee_email = 'private@example.edu', claim_status = 'claimed', "
+                "claim_code_hash = ?, qr_token_hash = ? WHERE ticket_id = ?",
+                ("a" * 64, "b" * 64, "1100"),
+            )
+            db.commit()
+        response_with_pii = self.request_organizer_revenue(
+            owner, token, "/api/organizer/revenue"
+        )
+        serialized = response_with_pii.get_data(as_text=True)
+        for private_value in (
+            "Private Attendee", "private@example.edu", "claim_code_hash",
+            "qr_token_hash", "a" * 64, "b" * 64, token, "otp",
+        ):
+            self.assertNotIn(private_value, serialized)
+
+    def test_organizer_revenue_empty_history_and_event_validation(self):
+        self.add_event()
+        owner, token = self.organizer_api_login()
+        overall = self.request_organizer_revenue(owner, token, "/api/organizer/revenue")
+        self.assertEqual(overall.status_code, 200)
+        self.assertEqual(overall.json["total_gross_revenue_wei"], "0")
+        self.assertEqual(overall.json["total_paid_tickets"], 0)
+        self.assertEqual(overall.json["total_verified_purchases"], 0)
+        self.assertEqual(overall.json["events"][0]["gross_revenue_wei"], "0")
+
+        malformed = self.request_organizer_revenue(
+            owner, token, "/api/organizer/events/not-an-id/revenue"
+        )
+        nonexistent = self.request_organizer_revenue(
+            owner, token, "/api/organizer/events/999/revenue"
+        )
+        self.assertEqual(malformed.status_code, 400)
+        self.assertEqual(nonexistent.status_code, 404)
+
+    def test_organizer_revenue_rejects_inconsistent_amounts_and_quantities(self):
+        self.add_event()
+        transaction_hash, _ticket_ids = self.add_verified_purchase("101", 21, 1, 100)
+        owner, token = self.organizer_api_login()
+        with self.app.app_context():
+            get_db().execute(
+                "UPDATE purchase_transactions SET total_paid_wei = '00100' WHERE transaction_hash = ?",
+                (transaction_hash,),
+            )
+            get_db().commit()
+        bad_amount = self.request_organizer_revenue(owner, token, "/api/organizer/revenue")
+        self.assertEqual(bad_amount.status_code, 409)
+
+        with self.app.app_context():
+            get_db().execute(
+                "UPDATE purchase_transactions SET total_paid_wei = '100', quantity = 2 "
+                "WHERE transaction_hash = ?",
+                (transaction_hash,),
+            )
+            get_db().commit()
+        bad_quantity = self.request_organizer_revenue(
+            owner, token, "/api/organizer/events/101/revenue"
+        )
+        self.assertEqual(bad_quantity.status_code, 409)
+
+    def test_organizer_staff_roster_requires_organizer_session(self):
+        self.assertEqual(self.client.get("/api/organizer/staff").status_code, 401)
+        self.assertEqual(
+            self.client.get(
+                "/api/organizer/staff",
+                headers=self.organizer_headers("invalid-staff-roster-token"),
+            ).status_code,
+            401,
+        )
+
+        expired_token = "expired-staff-roster-token"
+        with self.app.app_context():
+            db = get_db()
+            db.execute(
+                "INSERT INTO organizer_sessions (token_hash, wallet_address, expires_at, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (hashlib.sha256(expired_token.encode()).hexdigest(), PURCHASER,
+                 int(time.time()) - 1, int(time.time()) - 601),
+            )
+            db.commit()
+        self.assertEqual(
+            self.client.get(
+                "/api/organizer/staff",
+                headers=self.organizer_headers(expired_token),
+            ).status_code,
+            401,
+        )
+
+        _staff, _challenge, staff_login = self.sign_in_staff()
+        self.assertEqual(staff_login.status_code, 200)
+        self.assertEqual(
+            self.client.get(
+                "/api/organizer/staff",
+                headers=self.organizer_headers(staff_login.json["session_token"]),
+            ).status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.get(
+                "/api/organizer/staff?wallet_address=" + PURCHASER
+            ).status_code,
+            401,
+        )
+
+    def test_organizer_staff_roster_returns_chain_verified_wallets_only(self):
+        owner, token = self.organizer_api_login()
+        staff_wallets = [Account.create().address, Account.create().address]
+        with (
+            patch("app.routes.read_organizer_from_chain", return_value=owner.address),
+            patch("app.routes.read_authorized_staff_from_chain", return_value=staff_wallets),
+        ):
+            response = self.client.get(
+                "/api/organizer/staff", headers=self.organizer_headers(token)
+            )
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(response.json, {"staff_wallets": staff_wallets})
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        serialized = response.get_data(as_text=True)
+        self.assertNotIn(token, serialized)
+        self.assertNotIn("session_token", serialized)
+        self.assertNotIn("challenge", serialized)
+
+    def test_organizer_staff_roster_fails_safely_when_rpc_is_unavailable(self):
+        owner, token = self.organizer_api_login()
+        with (
+            patch("app.routes.read_organizer_from_chain", return_value=owner.address),
+            patch(
+                "app.routes.read_authorized_staff_from_chain",
+                side_effect=BlockchainUnavailable("offline"),
+            ),
+        ):
+            response = self.client.get(
+                "/api/organizer/staff", headers=self.organizer_headers(token)
+            )
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn(token, response.get_data(as_text=True))
+
+    def test_organizer_checkin_history_requires_organizer_session(self):
+        self.add_event()
+        paths = [
+            "/api/organizer/check-ins",
+            "/api/organizer/events/101/check-ins",
+        ]
+        for path in paths:
+            self.assertEqual(self.client.get(path).status_code, 401)
+            self.assertEqual(
+                self.client.get(
+                    path, headers=self.organizer_headers("invalid-checkin-history-token")
+                ).status_code,
+                401,
+            )
+
+        expired_token = "expired-checkin-history-token"
+        with self.app.app_context():
+            db = get_db()
+            db.execute(
+                "INSERT INTO organizer_sessions (token_hash, wallet_address, expires_at, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (hashlib.sha256(expired_token.encode()).hexdigest(), PURCHASER,
+                 int(time.time()) - 1, int(time.time()) - 601),
+            )
+            db.commit()
+        for path in paths:
+            self.assertEqual(
+                self.client.get(path, headers=self.organizer_headers(expired_token)).status_code,
+                401,
+            )
+
+        _staff, _challenge, staff_login = self.sign_in_staff()
+        self.assertEqual(staff_login.status_code, 200)
+        for path in paths:
+            self.assertEqual(
+                self.client.get(
+                    path,
+                    headers=self.organizer_headers(staff_login.json["session_token"]),
+                ).status_code,
+                401,
+            )
+
+    def test_organizer_checkin_history_returns_minimal_chain_records(self):
+        self.add_event()
+        owner, token = self.organizer_api_login()
+        record = {
+            "event_id": "101",
+            "ticket_id": "1001",
+            "staff_wallet_address": Account.create().address,
+            "transaction_hash": "0x" + "ab" * 32,
+            "block_number": 99,
+            "block_timestamp": "2026-12-06T12:00:00Z",
+        }
+        with (
+            patch("app.routes.read_organizer_from_chain", return_value=owner.address),
+            patch("app.routes.read_check_in_history_from_chain", return_value=[record]) as history,
+        ):
+            all_events = self.client.get(
+                "/api/organizer/check-ins", headers=self.organizer_headers(token)
+            )
+            one_event = self.client.get(
+                "/api/organizer/events/101/check-ins",
+                headers=self.organizer_headers(token),
+            )
+
+        self.assertEqual(all_events.status_code, 200, all_events.json)
+        self.assertEqual(all_events.json, {"check_ins": [record]})
+        history.assert_any_call(
+            "http://127.0.0.1:8545", CONTRACT, 31337
+        )
+        self.assertEqual(one_event.status_code, 200, one_event.json)
+        self.assertEqual(one_event.json, {"event_id": "101", "check_ins": [record]})
+        history.assert_any_call(
+            "http://127.0.0.1:8545", CONTRACT, 31337, event_id=101
+        )
+        self.assertEqual(one_event.headers["Cache-Control"], "no-store")
+        for response in (all_events, one_event):
+            serialized = response.get_data(as_text=True)
+            for forbidden in (
+                token, "session_token", "challenge", "qr_token", "qr_token_hash",
+                "claim_code", "otp", "attendee_name", "attendee_email",
+            ):
+                self.assertNotIn(forbidden, serialized)
+
+    def test_organizer_event_checkin_history_rejects_unknown_or_invalid_event(self):
+        owner, token = self.organizer_api_login()
+        with patch("app.routes.read_organizer_from_chain", return_value=owner.address):
+            invalid = self.client.get(
+                "/api/organizer/events/not-an-id/check-ins",
+                headers=self.organizer_headers(token),
+            )
+            missing = self.client.get(
+                "/api/organizer/events/999/check-ins",
+                headers=self.organizer_headers(token),
+            )
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(missing.status_code, 404)
+
+    def test_organizer_checkin_history_rpc_failure_returns_safe_error(self):
+        self.add_event()
+        owner, token = self.organizer_api_login()
+        with (
+            patch("app.routes.read_organizer_from_chain", return_value=owner.address),
+            patch(
+                "app.routes.read_check_in_history_from_chain",
+                side_effect=BlockchainUnavailable("RPC offline"),
+            ),
+        ):
+            response = self.client.get(
+                "/api/organizer/check-ins", headers=self.organizer_headers(token)
+            )
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json, {"error": "Blockchain verification is unavailable"})
+
+    def test_organizer_attendee_report_rejects_missing_invalid_and_expired_sessions(self):
+        self.add_event()
+        self.assertEqual(
+            self.client.get("/api/organizer/events/101/attendees").status_code,
+            401,
+        )
+        invalid = self.client.get(
+            "/api/organizer/events/101/attendees",
+            headers=self.organizer_headers("invalid-report-token"),
+        )
+        self.assertEqual(invalid.status_code, 401)
+
+        expired_token = "expired-report-token"
+        with self.app.app_context():
+            db = get_db()
+            db.execute(
+                "INSERT INTO organizer_sessions (token_hash, wallet_address, expires_at, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (
+                    hashlib.sha256(expired_token.encode()).hexdigest(), PURCHASER,
+                    int(time.time()) - 1, int(time.time()) - 601,
+                ),
+            )
+            db.commit()
+        expired = self.client.get(
+            "/api/organizer/events/101/attendees",
+            headers=self.organizer_headers(expired_token),
+        )
+        self.assertEqual(expired.status_code, 401)
+
+    def test_organizer_attendee_report_returns_claimed_pii_and_chain_checkin_only(self):
+        self.add_event()
+        self.add_report_ticket(
+            "1001", claim_status="claimed", attendee_name="Jordan Attendee",
+            attendee_email="jordan@example.edu", check_in_status="checked_in",
+            claim_code_hash="a" * 64, qr_token_hash="b" * 64,
+        )
+        self.add_report_ticket("1002", check_in_status="checked_in")
+        # A second event proves that a report cannot leak another event's tickets.
+        with self.app.app_context():
+            db = get_db()
+            db.execute(
+                "INSERT INTO events (event_id, title, event_date, location) VALUES (?, ?, ?, ?)",
+                ("202", "Other event", "2026-12-21", "Other Hall"),
+            )
+            db.commit()
+        self.add_report_ticket("2001", "202", claim_status="claimed",
+                               attendee_name="Other Person", attendee_email="other@example.edu")
+
+        owner, token = self.organizer_api_login()
+        sale_calls = []
+        ticket_calls = []
+
+        def sale_for(event_id, *_args):
+            sale_calls.append(event_id)
+            return {
+                "ticket_price_wei": "1", "max_capacity": "10",
+                "tickets_sold": "2", "tickets_available": "8",
+            }
+
+        def ticket_from_chain(ticket_id, *_args):
+            ticket_calls.append(str(ticket_id))
+            return {
+                "1001": {"event_id": 101, "purchaser": PURCHASER, "used": False},
+                "1002": {"event_id": 101, "purchaser": PURCHASER, "used": True},
+            }.get(str(ticket_id))
+
+        with (
+            patch("app.routes.read_organizer_from_chain", return_value=owner.address),
+            patch("app.routes.read_event_purchase_info", side_effect=sale_for),
+            patch("app.routes.read_ticket_from_chain", side_effect=ticket_from_chain),
+        ):
+            response = self.client.get(
+                "/api/organizer/events/101/attendees",
+                headers=self.organizer_headers(token),
+            )
+
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(sale_calls, [101])
+        self.assertEqual(ticket_calls, ["1001", "1002"])
+        self.assertEqual(
+            response.json["summary"],
+            {
+                "total_tickets_sold": 2,
+                "claimed_tickets": 1,
+                "checked_in_tickets": 1,
+                "not_checked_in_tickets": 1,
+            },
+        )
+        self.assertEqual(len(response.json["tickets"]), 2)
+        claimed, unclaimed = response.json["tickets"]
+        self.assertEqual(claimed["attendee_name"], "Jordan Attendee")
+        self.assertEqual(claimed["attendee_email"], "jordan@example.edu")
+        self.assertEqual(claimed["check_in_status"], "not_checked_in")
+        self.assertIsNone(unclaimed["attendee_name"])
+        self.assertIsNone(unclaimed["attendee_email"])
+        self.assertEqual(unclaimed["check_in_status"], "checked_in")
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        serialized = response.get_data(as_text=True)
+        for forbidden in ("a" * 64, "b" * 64, "claim_code_hash", "qr_token_hash",
+                          "otp", token):
+            self.assertNotIn(forbidden, serialized)
+        self.assertNotIn("Other Person", serialized)
+        self.assertNotIn("other@example.edu", serialized)
+
+    def test_organizer_attendee_report_rejects_buyer_and_staff_sessions(self):
+        self.add_event()
+        # A wallet address alone, and a valid staff token, are not organizer sessions.
+        buyer = self.client.get(
+            "/api/organizer/events/101/attendees?wallet_address=" + PURCHASER
+        )
+        self.assertEqual(buyer.status_code, 401)
+        _staff, _challenge, staff_login = self.sign_in_staff()
+        self.assertEqual(staff_login.status_code, 200)
+        response = self.client.get(
+            "/api/organizer/events/101/attendees",
+            headers=self.organizer_headers(staff_login.json["session_token"]),
+        )
+        self.assertEqual(response.status_code, 401)
+
+    def test_organizer_attendee_report_rejects_missing_event_and_invalid_id(self):
+        owner, token = self.organizer_api_login()
+        headers = self.organizer_headers(token)
+        with patch("app.routes.read_organizer_from_chain", return_value=owner.address):
+            invalid_id = self.client.get(
+                "/api/organizer/events/not-an-id/attendees", headers=headers
+            )
+            missing = self.client.get(
+                "/api/organizer/events/999/attendees", headers=headers
+            )
+        self.assertEqual(invalid_id.status_code, 400)
+        self.assertEqual(missing.status_code, 404)
+
+    def test_organizer_attendee_report_fails_closed_on_chain_mismatch_or_rpc_failure(self):
+        self.add_event()
+        self.add_report_ticket("1001")
+        owner, token = self.organizer_api_login()
+        headers = self.organizer_headers(token)
+        with (
+            patch("app.routes.read_organizer_from_chain", return_value=owner.address),
+            patch("app.routes.read_event_purchase_info", return_value={"tickets_sold": "1"}),
+            patch("app.routes.read_ticket_from_chain", side_effect=BlockchainUnavailable("offline")),
+        ):
+            unavailable = self.client.get(
+                "/api/organizer/events/101/attendees", headers=headers
+            )
+        self.assertEqual(unavailable.status_code, 503)
+
+        with (
+            patch("app.routes.read_organizer_from_chain", return_value=owner.address),
+            patch("app.routes.read_event_purchase_info", return_value={"tickets_sold": "1"}),
+            patch("app.routes.read_ticket_from_chain", return_value={
+                "event_id": 999, "purchaser": PURCHASER, "used": False,
+            }),
+        ):
+            mismatch = self.client.get(
+                "/api/organizer/events/101/attendees", headers=headers
+            )
+        self.assertEqual(mismatch.status_code, 409)
+
+        with (
+            patch("app.routes.read_organizer_from_chain", return_value=owner.address),
+            patch("app.routes.read_event_purchase_info", side_effect=BlockchainUnavailable("offline")),
+        ):
+            sale_unavailable = self.client.get(
+                "/api/organizer/events/101/attendees", headers=headers
+            )
+        self.assertEqual(sale_unavailable.status_code, 503)
+
+        with (
+            patch("app.routes.read_organizer_from_chain", return_value=owner.address),
+            patch("app.routes.read_event_purchase_info", return_value={"tickets_sold": "2"}),
+        ):
+            count_mismatch = self.client.get(
+                "/api/organizer/events/101/attendees", headers=headers
+            )
+        self.assertEqual(count_mismatch.status_code, 409)
+
+    def test_organizer_challenge_is_short_lived_no_store_and_hash_only(self):
+        response = self.client.post("/api/organizer/challenge", json={})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["expires_in_seconds"], 120)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        challenge = response.json["challenge"]
+        challenge_hash = hashlib.sha256(challenge.encode()).hexdigest()
+        with self.app.app_context():
+            rows = get_db().execute(
+                "SELECT challenge_hash FROM organizer_auth_challenges"
+            ).fetchall()
+        self.assertEqual([row["challenge_hash"] for row in rows], [challenge_hash])
+        self.assertNotIn(challenge, str(rows))
+
+    def test_contract_organizer_can_sign_in_and_only_session_hash_is_stored(self):
+        owner = Account.create()
+        _account, challenge, _signature, response = self.sign_in_organizer(
+            account=owner, owner=owner.address
+        )
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(response.json["wallet_address"].lower(), owner.address.lower())
+        self.assertEqual(response.json["expires_in_seconds"], 600)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        self.assertIn("organizer authentication", challenge["message"])
+        self.assertIn("Chain ID: 31337", challenge["message"])
+        self.assertIn(f"Contract: {CONTRACT.lower()}", challenge["message"])
+        self.assertIn(challenge["challenge"], challenge["message"])
+
+        raw_token = response.json["session_token"]
+        token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
+        with self.app.app_context():
+            db = get_db()
+            session = db.execute("SELECT * FROM organizer_sessions").fetchone()
+            self.assertEqual(session["token_hash"], token_hash)
+            self.assertNotEqual(session["token_hash"], raw_token)
+            self.assertEqual(session["wallet_address"].lower(), owner.address.lower())
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM organizer_auth_challenges").fetchone()[0], 0
+            )
+            challenge_hash = hashlib.sha256(challenge["challenge"].encode()).hexdigest()
+            self.assertIsNone(
+                db.execute(
+                    "SELECT 1 FROM organizer_auth_challenges WHERE challenge_hash = ?",
+                    (challenge_hash,),
+                ).fetchone()
+            )
+
+        with patch("app.routes.read_organizer_from_chain", return_value=owner.address):
+            session_status = self.client.get(
+                "/api/organizer/session", headers=self.organizer_headers(raw_token)
+            )
+        self.assertEqual(session_status.status_code, 200)
+        self.assertTrue(session_status.json["authenticated"])
+        self.assertEqual(session_status.json["wallet_address"].lower(), owner.address.lower())
+
+    def test_non_owner_and_browser_supplied_wallet_are_rejected(self):
+        owner = Account.create()
+        attacker = Account.create()
+        _account, _challenge, _signature, response = self.sign_in_organizer(
+            account=attacker,
+            owner=owner.address,
+            extra_data={"wallet_address": owner.address},
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(
+            response.json["error"], "This wallet is not the contract organizer"
+        )
+        with self.app.app_context():
+            self.assertEqual(
+                get_db().execute("SELECT count(*) FROM organizer_sessions").fetchone()[0], 0
+            )
+
+    def test_expired_organizer_challenge_is_rejected(self):
+        _account, challenge, signature = self.organizer_challenge_and_signature()
+        with patch("app.routes.time.time", return_value=int(time.time()) + 121):
+            response = self.client.post(
+                "/api/organizer/verify-wallet",
+                json={"challenge": challenge["challenge"], "signature": signature},
+            )
+        self.assertEqual(response.status_code, 401)
+
+    def test_organizer_challenge_is_single_use(self):
+        owner = Account.create()
+        _account, challenge, signature = self.organizer_challenge_and_signature(owner)
+        data = {"challenge": challenge["challenge"], "signature": signature}
+        with patch("app.routes.read_organizer_from_chain", return_value=owner.address):
+            first = self.client.post("/api/organizer/verify-wallet", json=data)
+            replay = self.client.post("/api/organizer/verify-wallet", json=data)
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(replay.status_code, 401)
+
+    def test_invalid_organizer_signature_consumes_challenge(self):
+        _account, challenge, _signature = self.organizer_challenge_and_signature()
+        response = self.client.post(
+            "/api/organizer/verify-wallet",
+            json={"challenge": challenge["challenge"], "signature": "not-a-signature"},
+        )
+        self.assertEqual(response.status_code, 401)
+        replay = self.client.post(
+            "/api/organizer/verify-wallet",
+            json={"challenge": challenge["challenge"], "signature": "not-a-signature"},
+        )
+        self.assertEqual(replay.status_code, 401)
+
+    def test_missing_organizer_signature_consumes_challenge(self):
+        challenge = self.client.post("/api/organizer/challenge", json={}).json
+        response = self.client.post(
+            "/api/organizer/verify-wallet", json={"challenge": challenge["challenge"]}
+        )
+        self.assertEqual(response.status_code, 400)
+        replay = self.client.post(
+            "/api/organizer/verify-wallet",
+            json={"challenge": challenge["challenge"], "signature": "anything"},
+        )
+        self.assertEqual(replay.status_code, 401)
+
+    def test_organizer_session_requires_valid_unexpired_bearer_token(self):
+        self.assertEqual(self.client.get("/api/organizer/session").status_code, 401)
+        self.assertEqual(
+            self.client.get(
+                "/api/organizer/session",
+                headers=self.organizer_headers("unknown-organizer-token"),
+            ).status_code,
+            401,
+        )
+
+        expired_token = "expired-organizer-token"
+        with self.app.app_context():
+            db = get_db()
+            db.execute(
+                "INSERT INTO organizer_sessions (token_hash, wallet_address, expires_at, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (
+                    hashlib.sha256(expired_token.encode()).hexdigest(),
+                    PURCHASER,
+                    int(time.time()) - 1,
+                    int(time.time()) - 601,
+                ),
+            )
+            db.commit()
+        response = self.client.get(
+            "/api/organizer/session", headers=self.organizer_headers(expired_token)
+        )
+        self.assertEqual(response.status_code, 401)
+        with self.app.app_context():
+            self.assertEqual(
+                get_db().execute("SELECT count(*) FROM organizer_sessions").fetchone()[0], 0
+            )
+
+    def test_organizer_session_is_revoked_when_contract_owner_changes(self):
+        owner = Account.create()
+        _account, _challenge, _signature, login = self.sign_in_organizer(
+            account=owner, owner=owner.address
+        )
+        self.assertEqual(login.status_code, 200)
+        changed_owner = Account.create()
+        with patch("app.routes.read_organizer_from_chain", return_value=changed_owner.address):
+            response = self.client.get(
+                "/api/organizer/session",
+                headers=self.organizer_headers(login.json["session_token"]),
+            )
+        self.assertEqual(response.status_code, 403)
+        with self.app.app_context():
+            self.assertEqual(
+                get_db().execute("SELECT count(*) FROM organizer_sessions").fetchone()[0], 0
+            )
+
+    def test_organizer_authentication_fails_closed_when_chain_is_unavailable(self):
+        owner = Account.create()
+        _account, challenge, signature = self.organizer_challenge_and_signature(owner)
+        with patch(
+            "app.routes.read_organizer_from_chain",
+            side_effect=BlockchainUnavailable("offline"),
+        ):
+            response = self.client.post(
+                "/api/organizer/verify-wallet",
+                json={"challenge": challenge["challenge"], "signature": signature},
+            )
+        self.assertEqual(response.status_code, 503)
+        with self.app.app_context():
+            self.assertEqual(
+                get_db().execute("SELECT count(*) FROM organizer_sessions").fetchone()[0], 0
+            )
+
+    def test_organizer_session_fails_closed_when_chain_is_unavailable(self):
+        owner = Account.create()
+        _account, _challenge, _signature, login = self.sign_in_organizer(
+            account=owner, owner=owner.address
+        )
+        with patch(
+            "app.routes.read_organizer_from_chain",
+            side_effect=BlockchainUnavailable("offline"),
+        ):
+            response = self.client.get(
+                "/api/organizer/session",
+                headers=self.organizer_headers(login.json["session_token"]),
+            )
+        self.assertEqual(response.status_code, 503)
+
+    def test_organizer_logout_revokes_bearer_session(self):
+        owner = Account.create()
+        _account, _challenge, _signature, login = self.sign_in_organizer(
+            account=owner, owner=owner.address
+        )
+        token = login.json["session_token"]
+        logout = self.client.post(
+            "/api/organizer/logout", headers=self.organizer_headers(token)
+        )
+        self.assertEqual(logout.status_code, 200)
+        status = self.client.get(
+            "/api/organizer/session", headers=self.organizer_headers(token)
+        )
+        self.assertEqual(status.status_code, 401)
+
     def test_staff_challenge_requires_authorized_wallet_and_is_single_use(self):
         wallet, challenge, denied = self.sign_in_staff(authorized=False)
         self.assertEqual(denied.status_code, 403)
@@ -819,7 +1868,7 @@ class PhaseThreeMigrationTests(unittest.TestCase):
             self.assertEqual(ticket["attendee_email"], "keep@example.edu")
             self.assertEqual(ticket["ticket_source"], "legacy")
             self.assertIsNone(ticket["purchase_transaction_hash"])
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 4)
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
             connection.close()
 
@@ -828,6 +1877,79 @@ class PhaseThreeMigrationTests(unittest.TestCase):
             self.assertEqual(result.exit_code, 0, result.output)
             connection = sqlite3.connect(database_path)
             self.assertEqual(connection.execute("SELECT count(*) FROM tickets").fetchone()[0], 1)
+            connection.close()
+
+    def test_v3_to_v4_migration_preserves_existing_application_and_staff_data(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database_path = Path(temp_dir) / "schema-v3.sqlite3"
+            app = create_app({"TESTING": True, "DATABASE": str(database_path)})
+            initialized = app.test_cli_runner().invoke(args=["init-db"])
+            self.assertEqual(initialized.exit_code, 0, initialized.output)
+
+            transaction_hash = "0x" + "ab" * 32
+            challenge_hash = "cd" * 32
+            staff_token_hash = "ef" * 32
+            with app.app_context():
+                db = get_db()
+                db.execute(
+                    "INSERT INTO events (event_id, title, event_date, location) "
+                    "VALUES ('501', 'Kept event', '2026-12-20', 'Hall B')"
+                )
+                db.execute(
+                    "INSERT INTO purchase_transactions (transaction_hash, chain_id, contract_address, "
+                    "event_id, purchaser_wallet_address, quantity, total_paid_wei, block_number) "
+                    "VALUES (?, 31337, ?, '501', ?, 1, '1000', 10)",
+                    (transaction_hash, CONTRACT, PURCHASER),
+                )
+                db.execute(
+                    "INSERT INTO tickets (ticket_id, event_id, purchaser_wallet_address, "
+                    "purchase_transaction_hash, purchase_log_index, ticket_source) "
+                    "VALUES ('701', '501', ?, ?, 2, 'purchase')",
+                    (PURCHASER, transaction_hash),
+                )
+                db.execute(
+                    "INSERT INTO otp_challenges (ticket_id, otp_hash, attendee_details_hash, "
+                    "expires_at, requested_at, window_started_at) "
+                    "VALUES ('701', ?, ?, 9999999999, 1, 1)",
+                    ("11" * 32, "22" * 32),
+                )
+                db.execute(
+                    "INSERT INTO staff_auth_challenges (challenge_hash, expires_at, created_at) "
+                    "VALUES (?, 9999999999, 1)",
+                    (challenge_hash,),
+                )
+                db.execute(
+                    "INSERT INTO staff_sessions (token_hash, wallet_address, expires_at, created_at) "
+                    "VALUES (?, ?, 9999999999, 1)",
+                    (staff_token_hash, PURCHASER),
+                )
+                db.commit()
+
+            connection = sqlite3.connect(database_path)
+            connection.executescript(
+                "DROP TABLE organizer_sessions;"
+                "DROP TABLE organizer_auth_challenges;"
+                "PRAGMA user_version = 3;"
+            )
+            connection.close()
+
+            migrated = app.test_cli_runner().invoke(args=["init-db"])
+            self.assertEqual(migrated.exit_code, 0, migrated.output)
+            migrated_again = app.test_cli_runner().invoke(args=["init-db"])
+            self.assertEqual(migrated_again.exit_code, 0, migrated_again.output)
+
+            connection = sqlite3.connect(database_path)
+            connection.row_factory = sqlite3.Row
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 4)
+            self.assertEqual(connection.execute("SELECT title FROM events WHERE event_id='501'").fetchone()[0], "Kept event")
+            self.assertEqual(connection.execute("SELECT count(*) FROM purchase_transactions").fetchone()[0], 1)
+            self.assertEqual(connection.execute("SELECT count(*) FROM tickets WHERE ticket_id='701'").fetchone()[0], 1)
+            self.assertEqual(connection.execute("SELECT count(*) FROM otp_challenges WHERE ticket_id='701'").fetchone()[0], 1)
+            self.assertEqual(connection.execute("SELECT token_hash FROM staff_sessions").fetchone()[0], staff_token_hash)
+            self.assertEqual(connection.execute("SELECT challenge_hash FROM staff_auth_challenges").fetchone()[0], challenge_hash)
+            self.assertEqual(connection.execute("SELECT count(*) FROM organizer_sessions").fetchone()[0], 0)
+            self.assertEqual(connection.execute("SELECT count(*) FROM organizer_auth_challenges").fetchone()[0], 0)
+            self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
             connection.close()
 
 

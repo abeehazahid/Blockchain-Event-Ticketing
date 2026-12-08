@@ -7,6 +7,23 @@
 *.p12
 *.pfx
 *.keystore
+*.mnemonic
+*.token
+*.secret
+*private_key*
+*private-key*
+*wallet_credentials*
+*wallet-credentials*
+*seed_phrase*
+*seed-phrase*
+*api_key*
+*api-key*
+*api_token*
+*api-token*
+*access_token*
+*access-token*
+*client_secret*
+*client-secret*
 secrets/
 credentials/
 
@@ -37,3 +54,29 @@ instance/
 
 # Local Hardhat node state and compiler cache
 .hardhat-local/
+
+# SQLite journal and write-ahead-log sidecars
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+*.db-wal
+*.db-shm
+*.db-journal
+
+# Logs, package-manager output, and additional generated caches
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.mypy_cache/
+.ruff_cache/
+.tox/
+htmlcov/
+dist/
+build/
+*.egg-info/
+.DS_Store
+Thumbs.db

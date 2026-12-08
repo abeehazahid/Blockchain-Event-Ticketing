@@ -3,156 +3,186 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Local Event Ticketing</title>
+    <meta name="theme-color" content="#101d33">
+    <title>Eventline · Event Ticketing</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
     <script defer src="{{ url_for('api.ethers_vendor') }}"></script>
     <script defer src="{{ url_for('api.zxing_vendor') }}"></script>
     <script defer src="{{ url_for('static', filename='app.js') }}"></script>
   </head>
   <body>
-    <main>
-      <header class="page-header">
-        <div>
-          <p class="eyebrow">Local Hardhat · Chain 31337</p>
-          <h1>Event tickets</h1>
-          <p>Event sale rules and ticket ownership are checked on the local blockchain.</p>
+    <main class="app-root">
+      <section id="role-landing" class="role-landing">
+        <div class="landing-brand"><span class="brand-mark">ET</span><span>Eventline<small>Blockchain event tickets</small></span></div>
+        <div class="landing-intro"><p class="eyebrow">One place for your event</p><h1>What would you like to do?</h1><p class="muted">Choose a workspace to continue. Wallet authentication is required for staff and organizer actions.</p></div>
+        <div class="role-card-grid">
+          <article class="role-card"><span class="role-card-icon buyer-icon">↗</span><p class="eyebrow">Find your next event</p><h2>Continue as Buyer</h2><p>Browse events, connect MetaMask to purchase tickets, and manage ticket claim codes.</p><button type="button" class="button-primary" data-open-role="buyer">Open buyer area <span aria-hidden="true">→</span></button></article>
+          <article class="role-card"><span class="role-card-icon staff-icon">✓</span><p class="eyebrow">At the venue</p><h2>Continue as Staff</h2><p>Sign in with an authorized staff wallet to scan ticket QR codes and check attendees in.</p><button type="button" class="button-primary" data-open-role="staff">Open staff check-in <span aria-hidden="true">→</span></button></article>
+          <article class="role-card"><span class="role-card-icon organizer-icon">▦</span><p class="eyebrow">Manage events</p><h2>Continue as Organizer</h2><p>Sign in with the contract owner wallet to manage events, attendees, sales and staff.</p><button type="button" class="button-primary" data-open-role="organizer">Organizer sign in <span aria-hidden="true">→</span></button></article>
         </div>
-        <button id="connect-wallet" type="button">Connect MetaMask</button>
-      </header>
-      <p id="wallet-status" class="muted">Wallet not connected</p>
-      <div id="message" class="message" role="status" aria-live="polite"></div>
-
-      <section class="panel">
-        <h2>Organizer: create an event</h2>
-        <p class="muted">The connected organizer wallet signs the event transaction and the off-chain display details.</p>
-        <form id="event-form" class="form-grid">
-          <label>Event ID (decimal)
-            <input id="event-id" inputmode="numeric" required pattern="0|[1-9][0-9]*">
-          </label>
-          <label>Ticket price (ETH)
-            <input id="event-price" inputmode="decimal" required placeholder="0.05">
-          </label>
-          <label>Maximum capacity
-            <input id="event-capacity" type="number" min="1" step="1" required>
-          </label>
-          <label>Title
-            <input id="event-title" maxlength="200" required>
-          </label>
-          <label>Date
-            <input id="event-date" type="date" required>
-          </label>
-          <label>Location
-            <input id="event-location" maxlength="200" required>
-          </label>
-          <label class="wide">Description
-            <textarea id="event-description" maxlength="5000" rows="3"></textarea>
-          </label>
-          <div class="wide button-row">
-            <button type="submit">Create event on-chain</button>
-            <button id="save-event-details" class="secondary" type="button">Retry saving event details</button>
-          </div>
-        </form>
-        <label class="hash-field">Event creation transaction hash
-          <input id="event-transaction-hash" autocomplete="off" placeholder="Filled after the transaction is mined">
-        </label>
-        <button id="withdraw-funds" class="secondary" type="button">Withdraw contract funds to organizer wallet</button>
-        <form id="staff-authorization-form" class="form-grid staff-admin-form">
-          <label>Staff wallet address
-            <input id="staff-address" autocomplete="off" placeholder="0x…" required>
-          </label>
-          <div class="button-row staff-admin-buttons">
-            <button id="authorize-staff" type="submit">Authorize staff wallet</button>
-            <button id="remove-staff" class="secondary" type="button">Remove authorization</button>
-          </div>
-        </form>
+        <p class="landing-footnote">Role selection only opens an interface. Protected actions still require server-side wallet authentication.</p>
       </section>
 
-      <section class="panel" id="staff-scanner-panel">
-        <h2>Staff: scan and check in</h2>
-        <p class="muted">Sign in with the authorized staff wallet. Your wallet signs the check-in transaction; Flask never receives its private key.</p>
-        <div class="button-row">
-          <button id="staff-sign-in" type="button">Sign in with staff wallet</button>
-          <button id="staff-sign-out" class="secondary" type="button" disabled>Sign out</button>
+      <section id="organizer-page" class="role-page" hidden>
+      <section id="organizer-gate" class="auth-gate">
+        <div class="gate-brand"><span class="brand-mark">ET</span><span>Eventline <small>Organizer portal</small></span></div>
+        <div class="gate-card">
+          <p class="eyebrow">Secure organizer access</p>
+          <h1>Manage your events</h1>
+          <p class="muted">Connect the wallet that owns the Ticketing contract, then sign a one-time message. Your private key stays in MetaMask.</p>
+          <button id="organizer-sign-in" class="button-primary button-large" type="button">Connect and sign in with MetaMask</button>
+          <p id="organizer-status" class="inline-status" role="status" aria-live="polite">Organizer is not signed in.</p>
+          <div class="network-note"><span class="status-dot"></span><span>Local development network · Hardhat · Chain 31337</span></div>
+          <button type="button" class="text-button back-link" data-back-roles>← Back to role selection</button>
         </div>
-        <p id="staff-status" class="result" role="status" aria-live="polite">Staff is not signed in.</p>
-        <div class="button-row">
-          <button id="start-camera-scan" type="button" disabled>Start camera scanner</button>
-          <button id="stop-camera-scan" class="secondary" type="button" disabled>Stop camera</button>
+      </section>
+
+      <div id="organizer-dashboard" class="dashboard-layout" hidden>
+        <aside id="dashboard-sidebar" class="sidebar">
+          <a class="brand" href="#dashboard-view-overview" data-go-view="overview" aria-label="Eventline dashboard home">
+            <span class="brand-mark">ET</span>
+            <span class="brand-name">Eventline<small>Organizer portal</small></span>
+          </a>
+          <p class="sidebar-label">Workspace</p>
+          <nav class="dashboard-nav" aria-label="Organizer dashboard">
+            <button type="button" class="nav-item active" data-dashboard-view="overview"><span class="nav-icon">◫</span>Overview</button>
+            <button type="button" class="nav-item" data-dashboard-view="events"><span class="nav-icon">▦</span>My Events</button>
+            <button type="button" class="nav-item" data-dashboard-view="create"><span class="nav-icon">＋</span>Create Event</button>
+            <button type="button" class="nav-item" data-dashboard-view="attendees"><span class="nav-icon">♙</span>Attendees</button>
+            <button type="button" class="nav-item" data-dashboard-view="revenue"><span class="nav-icon">↗</span>Revenue</button>
+            <button type="button" class="nav-item" data-dashboard-view="staff"><span class="nav-icon">♧</span>Staff Management</button>
+            <button type="button" class="nav-item" data-dashboard-view="checkins"><span class="nav-icon">✓</span>Check-in History</button>
+          </nav>
+          <div class="sidebar-bottom">
+            <p class="sidebar-label">Authenticated wallet</p>
+            <p id="sidebar-organizer-wallet" class="wallet-compact">Checking session…</p>
+            <button id="organizer-sign-out" class="nav-logout" type="button">↪ <span>Log out</span></button>
+          </div>
+        </aside>
+
+        <div class="dashboard-main">
+          <header class="dashboard-topbar">
+            <button id="sidebar-toggle" class="icon-button mobile-menu" type="button" aria-label="Open navigation" aria-expanded="false">☰</button>
+            <div class="breadcrumbs"><span>Organizer</span><span class="crumb-separator">/</span><strong id="current-view-title">Overview</strong></div>
+            <div class="topbar-right"><span class="network-pill"><span class="status-dot"></span>Hardhat · 31337</span><span id="dashboard-organizer-wallet" class="wallet-pill">—</span></div>
+          </header>
+          <button type="button" class="text-button dashboard-back-link" data-back-roles>← Switch workspace</button>
+          <div id="dashboard-alert" class="dashboard-alert" role="status" aria-live="polite" hidden></div>
+
+          <section id="dashboard-view-overview" class="dashboard-view" data-dashboard-panel="overview">
+            <div class="view-heading">
+              <div><p class="eyebrow">Your venue at a glance</p><h1>Overview</h1><p class="muted">A live summary from your event records and verified blockchain activity.</p></div>
+              <button class="button-primary" type="button" data-go-view="create">＋ Create event</button>
+            </div>
+            <div class="metric-grid">
+              <article class="metric-card"><div class="metric-label"><span class="metric-icon violet">▦</span>Total events</div><p id="metric-event-count" class="metric-value">—</p><p class="metric-caption">Events in your organizer account</p></article>
+              <article class="metric-card"><div class="metric-label"><span class="metric-icon blue">♙</span>Paid tickets</div><p id="metric-paid-tickets" class="metric-value">—</p><p class="metric-caption">Complimentary tickets excluded</p></article>
+              <article class="metric-card"><div class="metric-label"><span class="metric-icon green">◈</span>Gross sales</div><p id="metric-gross-revenue" class="metric-value">—</p><p id="metric-gross-wei" class="metric-caption">Verified purchase total</p></article>
+              <article class="metric-card"><div class="metric-label"><span class="metric-icon orange">✓</span>Check-ins</div><p id="metric-checkins" class="metric-value">—</p><p class="metric-caption">Confirmed on the blockchain</p></article>
+            </div>
+            <p class="financial-note">Gross sales are recorded ticket payments. This figure is not profit, net proceeds, or a withdrawable balance.</p>
+            <div class="content-grid overview-grid">
+              <section class="content-card"><div class="card-heading"><div><h2>Events</h2><p class="muted">Your current event lineup</p></div><button class="text-button" type="button" data-go-view="events">View all</button></div><div id="overview-events-state" class="state-message">Loading event summary…</div><div id="overview-events-list" class="compact-event-list"></div></section>
+              <section class="content-card"><div class="card-heading"><div><h2>Recent check-ins</h2><p class="muted">Latest confirmed entries</p></div><button class="text-button" type="button" data-go-view="checkins">View history</button></div><div id="overview-checkins-state" class="state-message">Loading check-ins…</div><div id="overview-checkins-list" class="activity-list"></div></section>
+            </div>
+            <div class="refresh-row"><button class="button-secondary" type="button" data-refresh-dashboard>↻ Refresh overview</button></div>
+          </section>
+
+          <section id="dashboard-view-events" class="dashboard-view" data-dashboard-panel="events" hidden>
+            <div class="view-heading"><div><p class="eyebrow">Manage your lineup</p><h1>My Events</h1><p class="muted">Ticket price and capacity come from the contract. Display details can be edited here.</p></div><div class="form-actions"><button class="button-secondary" type="button" data-refresh-events>↻ Refresh</button><button class="button-primary" type="button" data-go-view="create">＋ Create event</button></div></div>
+            <div id="organizer-events-state" class="state-message">Loading events…</div>
+            <div id="organizer-event-list" class="event-card-grid"></div>
+            <section id="event-edit-panel" class="content-card edit-card" hidden>
+              <div class="card-heading"><div><p class="eyebrow">Off-chain event details</p><h2>Edit event</h2></div><button id="cancel-event-edit" class="icon-button" type="button" aria-label="Close edit form">×</button></div>
+              <form id="event-edit-form" class="form-grid dashboard-form">
+                <input id="edit-event-id" type="hidden">
+                <label>Title<input id="edit-event-title" maxlength="200" required></label>
+                <label>Date<input id="edit-event-date" type="date" required></label>
+                <label>Location<input id="edit-event-location" maxlength="200" required></label>
+                <label class="wide">Description<textarea id="edit-event-description" maxlength="5000" rows="4"></textarea></label>
+                <div class="wide form-actions"><button id="save-event-edit" class="button-primary" type="submit">Save event details</button><span id="event-edit-status" class="muted" role="status"></span></div>
+              </form>
+            </section>
+          </section>
+
+          <section id="dashboard-view-create" class="dashboard-view" data-dashboard-panel="create" hidden>
+            <div class="view-heading"><div><p class="eyebrow">MetaMask transaction</p><h1>Create Event</h1><p class="muted">The organizer wallet creates the event on-chain and signs the display details saved in SQLite.</p></div></div>
+            <section class="content-card">
+              <form id="event-form" class="form-grid dashboard-form">
+                <label>Event ID <span class="label-hint">Unique decimal ID</span><input id="event-id" inputmode="numeric" required pattern="0|[1-9][0-9]*"></label>
+                <label>Ticket price <span class="label-hint">ETH per ticket</span><input id="event-price" inputmode="decimal" required placeholder="0.05"></label>
+                <label>Maximum capacity<input id="event-capacity" type="number" min="1" step="1" required></label>
+                <label>Title<input id="event-title" maxlength="200" required></label>
+                <label>Date<input id="event-date" type="date" required></label>
+                <label>Location<input id="event-location" maxlength="200" required></label>
+                <label class="wide">Description<textarea id="event-description" maxlength="5000" rows="4"></textarea></label>
+                <div class="wide form-actions"><button class="button-primary" type="submit">Create event on-chain</button><button id="save-event-details" class="button-secondary" type="button">Retry saving event details</button></div>
+              </form>
+              <label class="hash-field">Event creation transaction hash<input id="event-transaction-hash" autocomplete="off" placeholder="Filled after the transaction is mined"></label>
+              <div id="message" class="message" role="status" aria-live="polite"></div>
+            </section>
+            <section class="content-card contract-action-card"><div><h2>Organizer contract action</h2><p class="muted">Withdraws the contract balance to the organizer wallet after you confirm the transaction in MetaMask.</p></div><button id="withdraw-funds" class="button-secondary" type="button">Withdraw contract funds</button></section>
+          </section>
+
+          <section id="dashboard-view-attendees" class="dashboard-view" data-dashboard-panel="attendees" hidden>
+            <div class="view-heading"><div><p class="eyebrow">Private organizer report</p><h1>Attendees</h1><p class="muted">Attendee details are available only in this authenticated organizer view.</p></div><div class="form-actions"><label class="inline-select">Event<select id="attendee-event-select"><option value="">Choose an event</option></select></label><button class="button-secondary" type="button" data-refresh-attendees>↻ Refresh</button></div></div>
+            <div id="attendee-report-summary" class="summary-strip" hidden></div>
+            <section class="content-card table-card"><div id="attendee-report-state" class="state-message">Choose an event to load its report.</div><div class="table-scroll"><table><thead><tr><th>Ticket</th><th>Attendee</th><th>Purchaser wallet</th><th>Claim</th><th>Check-in</th></tr></thead><tbody id="attendee-report-body"></tbody></table></div></section>
+          </section>
+
+          <section id="dashboard-view-revenue" class="dashboard-view" data-dashboard-panel="revenue" hidden>
+            <div class="view-heading"><div><p class="eyebrow">Verified purchases</p><h1>Revenue</h1><p class="muted">Gross ticket sales based on verified purchase transactions.</p></div><button class="button-secondary" type="button" data-load-revenue>↻ Refresh</button></div>
+            <section class="revenue-hero"><div><p class="eyebrow">Total gross sales</p><p id="revenue-total-eth" class="revenue-total">—</p><p id="revenue-total-wei" class="revenue-wei">Loading verified sales…</p></div><div class="revenue-stats"><div><span>Paid tickets</span><strong id="revenue-paid-tickets">—</strong></div><div><span>Verified purchases</span><strong id="revenue-purchase-count">—</strong></div></div></section>
+            <p class="financial-note">Gross sales are not profit, net proceeds, or an available/withdrawable contract balance.</p>
+            <section class="content-card table-card"><div class="card-heading"><div><h2>Event breakdown</h2><p class="muted">Complimentary tickets are not counted as paid tickets or revenue.</p></div></div><div id="revenue-state" class="state-message">Loading revenue…</div><p id="event-revenue-detail" class="event-revenue-detail" hidden></p><div class="table-scroll"><table><thead><tr><th>Event</th><th>Gross sales (wei)</th><th>Paid tickets</th><th>Verified purchases</th></tr></thead><tbody id="revenue-body"></tbody></table></div></section>
+          </section>
+
+          <section id="dashboard-view-staff" class="dashboard-view" data-dashboard-panel="staff" hidden>
+            <div class="view-heading"><div><p class="eyebrow">On-chain authorization</p><h1>Staff Management</h1><p class="muted">The roster is checked against current contract authorization. Organizer wallet signs authorization changes in MetaMask.</p></div><button class="button-secondary" type="button" data-load-staff>↻ Refresh roster</button></div>
+            <div class="content-grid staff-grid">
+              <section class="content-card"><div class="card-heading"><div><h2>Authorized wallets</h2><p class="muted">Current contract state</p></div></div><div id="staff-roster-state" class="state-message">Loading authorized staff…</div><ul id="staff-roster-list" class="wallet-list"></ul></section>
+              <section class="content-card"><div class="card-heading"><div><h2>Change authorization</h2><p class="muted">Transactions are signed by your organizer wallet.</p></div></div><form id="staff-authorization-form" class="form-grid dashboard-form staff-admin-form"><label class="wide">Staff wallet address<input id="staff-address" autocomplete="off" placeholder="0x…" required></label><div class="wide form-actions"><button id="authorize-staff" class="button-primary" type="submit">Authorize staff wallet</button><button id="remove-staff" class="button-secondary" type="button">Remove authorization</button></div></form><div id="staff-authorization-status" class="message" role="status" aria-live="polite"></div></section>
+            </div>
+          </section>
+
+          <section id="dashboard-view-checkins" class="dashboard-view" data-dashboard-panel="checkins" hidden>
+            <div class="view-heading"><div><p class="eyebrow">Blockchain-confirmed activity</p><h1>Check-in History</h1><p class="muted">Records are read from TicketCheckedIn contract events.</p></div><label class="inline-select">Filter by event<select id="checkin-event-filter"><option value="">All events</option></select></label></div>
+            <section class="content-card table-card"><div class="card-heading"><div><h2>Successful check-ins</h2></div><button class="button-secondary" type="button" data-load-checkins>↻ Refresh</button></div><div id="checkin-history-state" class="state-message">Loading history…</div><div class="table-scroll"><table><thead><tr><th>Ticket</th><th>Event</th><th>Staff wallet</th><th>Transaction</th><th>Block time (UTC)</th></tr></thead><tbody id="checkin-history-body"></tbody></table></div></section>
+          </section>
+          <footer class="dashboard-footer">Organizer workspace · Local development only · Blockchain records are verified against the configured Hardhat network.</footer>
         </div>
-        <video id="staff-camera" class="staff-camera" playsinline muted hidden></video>
-        <p class="muted">If camera access is unavailable, paste the QR token manually:</p>
-        <form id="manual-qr-form" class="form-grid">
-          <label class="wide">QR token
-            <input id="manual-qr-token" autocomplete="off" required>
-          </label>
-          <div class="wide"><button id="manual-qr-submit" type="submit" disabled>Verify QR token</button></div>
-        </form>
-        <div id="staff-ticket-details" class="staff-ticket-details" aria-live="polite"></div>
-        <button id="confirm-check-in" type="button" hidden>Confirm on-chain check-in</button>
+      </div>
       </section>
 
-      <section class="panel">
-        <h2>Buy tickets</h2>
-        <p class="muted">Choose an event and quantity. MetaMask pays the exact total in native ETH. Attendee details are not needed during purchase.</p>
-        <div class="form-grid">
-          <label>Event
-            <select id="event-select"><option value="">Loading events…</option></select>
-          </label>
-          <label>Quantity
-            <input id="quantity" type="number" min="1" step="1" value="1">
-          </label>
-          <div id="sale-info" class="sale-info wide">Select an event to read its price and remaining capacity.</div>
-          <div class="wide button-row">
-            <button id="buy-tickets" type="button">Pay and buy tickets</button>
-            <button id="refresh-events" class="secondary" type="button">Refresh events</button>
+      <section id="buyer-page" class="role-page buyer-page" hidden>
+        <header class="role-page-header"><div><a class="brand" href="/" data-back-roles><span class="brand-mark">ET</span><span class="brand-name">Eventline<small>Buyer area</small></span></a></div><button type="button" class="button-secondary" data-back-roles>← All workspaces</button></header>
+        <div class="role-page-intro"><p class="eyebrow">Discover and book</p><h1>Events and tickets</h1><p class="muted">Browse event details, pay with MetaMask, or claim a ticket shared with you.</p></div>
+        <div class="buyer-layout">
+          <div class="buyer-primary">
+          <div class="tools-heading"><div><p class="eyebrow">Ticket purchase</p><h2>Buy tickets</h2><p class="muted">Native ETH payment on the local Hardhat network. Attendee details are not needed during purchase.</p></div><button id="connect-wallet" class="button-secondary" type="button">Connect MetaMask</button></div>
+          <p id="wallet-status" class="muted">Wallet not connected</p>
+          <div id="message-tools" class="message" role="status" aria-live="polite"></div>
+          <section class="tool-card buyer-purchase-card">
+            <div class="form-grid"><label>Event<select id="event-select"><option value="">Loading events…</option></select></label><label>Quantity<input id="quantity" type="number" min="1" step="1" value="1"></label><div id="sale-info" class="sale-info wide">Select an event to read its price and remaining capacity.</div><div class="wide form-actions"><button id="buy-tickets" class="button-primary" type="button">Pay and buy tickets</button><button id="refresh-events" class="button-secondary" type="button">Refresh events</button></div></div>
+            <label class="hash-field">Purchase transaction hash<input id="purchase-transaction-hash" autocomplete="off" placeholder="Filled after MetaMask mines the purchase"></label><button id="verify-purchase" class="button-secondary" type="button">Verify / retry recording this purchase</button><div id="purchase-result" class="result"></div><div id="claim-code-list" class="claim-code-list" aria-live="polite"></div>
+          </section>
+          <section class="tool-card public-events-card"><h3>Available events</h3><ul id="event-list" class="event-list"><li>Loading events…</li></ul></section>
+          </div>
+          <div class="buyer-secondary">
+          <section class="tool-card claim-card"><p class="eyebrow">Attendee claim</p><h2>Claim a ticket</h2><p class="muted">Enter the ticket ID and private claim code shared by the purchaser. No wallet is needed; your details stay in SQLite.</p>
+            <form id="claim-start-form" class="form-grid"><label>Ticket ID<input id="claim-ticket-id" inputmode="numeric" required></label><label>Claim authorization code<input id="claim-code" autocomplete="off" required></label><label>Full name<input id="attendee-name" maxlength="200" autocomplete="name" required></label><label>Email address<input id="attendee-email" type="email" maxlength="254" autocomplete="email" required></label><div class="wide form-actions"><button id="request-otp" class="button-primary" type="submit">Request verification code</button></div></form>
+            <form id="claim-otp-form" class="form-grid" hidden><label>Six-digit verification code<input id="claim-otp" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required></label><div class="wide form-actions"><button id="verify-otp" class="button-primary" type="submit">Verify and claim ticket</button></div></form><p id="claim-message" class="result" role="status" aria-live="polite"></p><div id="claimed-qr" class="claimed-qr"></div>
+          </section>
           </div>
         </div>
-        <label class="hash-field">Purchase transaction hash
-          <input id="purchase-transaction-hash" autocomplete="off" placeholder="Filled after MetaMask mines the purchase">
-        </label>
-        <button id="verify-purchase" class="secondary" type="button">Verify / retry recording this purchase</button>
-        <div id="purchase-result" class="result"></div>
-        <div id="claim-code-list" class="claim-code-list" aria-live="polite"></div>
       </section>
 
-      <section class="panel">
-        <h2>Attendee: claim a ticket</h2>
-        <p class="muted">Enter the ticket ID and the private claim code shared by the purchaser. Your details stay in SQLite and are not written to the blockchain.</p>
-        <form id="claim-start-form" class="form-grid">
-          <label>Ticket ID
-            <input id="claim-ticket-id" inputmode="numeric" required>
-          </label>
-          <label>Claim authorization code
-            <input id="claim-code" autocomplete="off" required>
-          </label>
-          <label>Full name
-            <input id="attendee-name" maxlength="200" autocomplete="name" required>
-          </label>
-          <label>Email address
-            <input id="attendee-email" type="email" maxlength="254" autocomplete="email" required>
-          </label>
-          <div class="wide button-row">
-            <button id="request-otp" type="submit">Request verification code</button>
-          </div>
-        </form>
-        <form id="claim-otp-form" class="form-grid" hidden>
-          <label>Six-digit verification code
-            <input id="claim-otp" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required>
-          </label>
-          <div class="wide button-row">
-            <button id="verify-otp" type="submit">Verify and claim ticket</button>
-          </div>
-        </form>
-        <p id="claim-message" class="result" role="status" aria-live="polite"></p>
-        <div id="claimed-qr" class="claimed-qr"></div>
+      <section id="staff-page" class="role-page staff-page" hidden>
+        <header class="role-page-header"><div><a class="brand" href="/" data-back-roles><span class="brand-mark">ET</span><span class="brand-name">Eventline<small>Staff check-in</small></span></a></div><button type="button" class="button-secondary" data-back-roles>← All workspaces</button></header>
+        <div class="role-page-intro"><p class="eyebrow">Venue access</p><h1>Staff check-in</h1><p class="muted">Connect an authorized staff wallet, verify the attendee against the ticket, then confirm check-in on-chain.</p></div>
+        <section class="tool-card staff-workspace" id="staff-scanner-panel"><div class="tools-heading"><div><p class="eyebrow">Wallet authorization</p><h2>Staff scanner</h2><p class="muted">Only wallets authorized by the Ticketing contract can sign in.</p></div><button id="staff-connect-wallet" class="button-secondary" type="button">Connect MetaMask</button></div><div class="form-actions"><button id="staff-sign-in" class="button-primary" type="button">Sign in with staff wallet</button><button id="staff-sign-out" class="button-secondary" type="button" disabled>Sign out</button></div><p id="staff-status" class="result" role="status" aria-live="polite">Staff is not signed in.</p><div class="form-actions"><button id="start-camera-scan" class="button-secondary" type="button" disabled>Start camera scanner</button><button id="stop-camera-scan" class="button-secondary" type="button" disabled>Stop camera</button></div><video id="staff-camera" class="staff-camera" playsinline muted hidden></video><p class="muted">If the camera is unavailable, paste the QR token manually:</p><form id="manual-qr-form" class="form-grid"><label class="wide">QR token<input id="manual-qr-token" autocomplete="off" required></label><div class="wide"><button id="manual-qr-submit" class="button-secondary" type="submit" disabled>Verify QR token</button></div></form><div id="staff-ticket-details" class="staff-ticket-details" aria-live="polite"></div><button id="confirm-check-in" class="button-primary" type="button" hidden>Confirm on-chain check-in</button></section>
       </section>
-
-      <section class="panel">
-        <h2>Events in SQLite</h2>
-        <ul id="event-list" class="event-list"><li>Loading…</li></ul>
-      </section>
-
-      <footer>Local development only. OTPs are printed in the Flask terminal. Do not expose this app publicly.</footer>
+      <footer class="page-footer">Local development only. OTPs are printed in the Flask terminal. Do not expose this app publicly.</footer>
     </main>
   </body>
 </html>

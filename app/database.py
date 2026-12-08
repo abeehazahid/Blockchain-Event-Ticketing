@@ -5,7 +5,7 @@ from pathlib import Path
 
 from flask import current_app, g
 
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 4
 
 
 def _table_exists(connection, table_name):
@@ -37,6 +37,16 @@ def _run_version_two_migration(connection):
 
 def _run_version_three_migration(connection):
     migration_path = Path(__file__).with_name("migrations") / "003_staff_sessions.sql"
+    script = migration_path.read_text(encoding="utf-8")
+    connection.executescript(
+        "BEGIN IMMEDIATE;\n"
+        + script
+        + "\nPRAGMA user_version = 3;\nCOMMIT;"
+    )
+
+
+def _run_version_four_migration(connection):
+    migration_path = Path(__file__).with_name("migrations") / "004_organizer_sessions.sql"
     script = migration_path.read_text(encoding="utf-8")
     connection.executescript(
         "BEGIN IMMEDIATE;\n"
@@ -104,6 +114,8 @@ def init_db():
                     _run_version_two_migration(connection)
                 elif version == 2:
                     _run_version_three_migration(connection)
+                elif version == 3:
+                    _run_version_four_migration(connection)
                 version += 1
 
         connection.execute("PRAGMA foreign_keys = ON")

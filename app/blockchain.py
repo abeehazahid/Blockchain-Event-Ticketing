@@ -5,6 +5,7 @@ buyer purchases and organizer withdrawals.
 """
 
 import re
+from datetime import datetime, timezone
 
 from web3 import Web3
 from web3.exceptions import ContractLogicError, TransactionNotFound
@@ -106,6 +107,25 @@ TICKETING_ABI = [
         "name": "TicketsPurchased",
         "type": "event",
     },
+    {
+        "anonymous": False,
+        "inputs": [
+            {"indexed": True, "internalType": "address", "name": "staff", "type": "address"},
+            {"indexed": False, "internalType": "bool", "name": "authorized", "type": "bool"},
+        ],
+        "name": "StaffAuthorizationChanged",
+        "type": "event",
+    },
+    {
+        "anonymous": False,
+        "inputs": [
+            {"indexed": True, "internalType": "uint256", "name": "ticketId", "type": "uint256"},
+            {"indexed": True, "internalType": "uint256", "name": "eventId", "type": "uint256"},
+            {"indexed": True, "internalType": "address", "name": "staff", "type": "address"},
+        ],
+        "name": "TicketCheckedIn",
+        "type": "event",
+    },
 ]
 
 TRANSACTION_HASH_PATTERN = re.compile(r"^0x[0-9a-fA-F]{64}$")
@@ -204,6 +224,19 @@ def read_event_purchase_info(
     }
 
 
+def read_event_ids_from_chain(rpc_url, contract_address, expected_chain_id=None):
+    """Enumerate event IDs from EventCreated logs on the configured contract."""
+    _web3, _address, contract = _connect(
+        rpc_url, contract_address, expected_chain_id=expected_chain_id
+    )
+    try:
+        logs = contract.events.EventCreated().get_logs(from_block=0)
+        event_ids = {str(int(log["args"]["eventId"])) for log in logs}
+        return sorted(event_ids, key=int)
+    except Exception as error:
+        raise BlockchainUnavailable("Could not list events from the blockchain") from error
+
+
 def is_staff_authorized(wallet_address, rpc_url, contract_address, expected_chain_id=None):
     """Read staff authorization from the configured contract; never trust a browser claim."""
     _web3, _address, contract = _connect(
@@ -213,6 +246,120 @@ def is_staff_authorized(wallet_address, rpc_url, contract_address, expected_chai
         return bool(contract.functions.authorizedStaff(wallet_address).call())
     except Exception as error:
         raise BlockchainUnavailable("Could not read staff authorization from the blockchain") from error
+
+
+def read_authorized_staff_from_chain(rpc_url, contract_address, expected_chain_id=None):
+    """Rebuild staff candidates from history, then return only currently authorized wallets."""
+    _web3, _address, contract = _connect(
+        rpc_url, contract_address, expected_chain_id=expected_chain_id
+    )
+    try:
+        logs = contract.events.StaffAuthorizationChanged().get_logs(from_block=0)
+        candidates = {}
+        for log in logs:
+            staff_address = log["args"]["staff"]
+            if not Web3.is_address(staff_address):
+                raise BlockchainUnavailable("Staff authorization history contains an invalid address")
+            checksum_address = Web3.to_checksum_address(staff_address)
+            candidates[checksum_address.lower()] = checksum_address
+
+        authorized_wallets = []
+        for wallet in candidates.values():
+            if contract.functions.authorizedStaff(wallet).call():
+                authorized_wallets.append(wallet)
+        return sorted(authorized_wallets, key=str.lower)
+    except BlockchainUnavailable:
+        raise
+    except Exception as error:
+        raise BlockchainUnavailable("Could not read staff authorization history from the blockchain") from error
+
+
+def read_check_in_history_from_chain(
+    rpc_url, contract_address, expected_chain_id=None, event_id=None
+):
+    """Read complete check-in logs and their UTC block times from the configured contract."""
+    web3, checksum_address, contract = _connect(
+        rpc_url, contract_address, expected_chain_id=expected_chain_id
+    )
+    try:
+        event_reader = contract.events.TicketCheckedIn()
+        if event_id is None:
+            logs = event_reader.get_logs(from_block=0)
+        else:
+            logs = event_reader.get_logs(
+                from_block=0, argument_filters={"eventId": int(event_id)}
+            )
+
+        records_by_log = {}
+        block_timestamps = {}
+        for log in logs:
+            log_address = log.get("address")
+            if (
+                not Web3.is_address(log_address)
+                or Web3.to_checksum_address(log_address).lower() != checksum_address.lower()
+            ):
+                raise BlockchainUnavailable("Check-in log came from an unexpected contract")
+
+            args = log["args"]
+            actual_event_id = int(args["eventId"])
+            if event_id is not None and actual_event_id != int(event_id):
+                continue
+            ticket_id = int(args["ticketId"])
+            staff_address = args["staff"]
+            if not Web3.is_address(staff_address):
+                raise BlockchainUnavailable("Check-in log contains an invalid staff address")
+
+            transaction_hash = Web3.to_hex(log["transactionHash"])
+            block_number = int(log["blockNumber"])
+            log_index = int(log["logIndex"])
+            if block_number not in block_timestamps:
+                block = web3.eth.get_block(block_number)
+                timestamp = int(block["timestamp"])
+                block_timestamps[block_number] = (
+                    datetime.fromtimestamp(timestamp, tz=timezone.utc)
+                    .isoformat()
+                    .replace("+00:00", "Z")
+                )
+
+            # Transaction hash plus log index uniquely identifies a chain log.
+            identity = (transaction_hash.lower(), log_index)
+            records_by_log[identity] = {
+                "event_id": str(actual_event_id),
+                "ticket_id": str(ticket_id),
+                "staff_wallet_address": Web3.to_checksum_address(staff_address),
+                "transaction_hash": transaction_hash,
+                "block_number": block_number,
+                "block_timestamp": block_timestamps[block_number],
+                "_log_index": log_index,
+            }
+
+        records = list(records_by_log.values())
+        records.sort(key=lambda record: (record["block_number"], record["_log_index"]))
+        for record in records:
+            del record["_log_index"]
+        return records
+    except BlockchainUnavailable:
+        raise
+    except WrongChainError:
+        raise
+    except Exception as error:
+        raise BlockchainUnavailable("Could not read complete check-in history from the blockchain") from error
+
+
+def read_organizer_from_chain(rpc_url, contract_address, expected_chain_id=None):
+    """Return the owner address configured in the deployed ticketing contract."""
+    _web3, _address, contract = _connect(
+        rpc_url, contract_address, expected_chain_id=expected_chain_id
+    )
+    try:
+        organizer = contract.functions.organizer().call()
+        if not Web3.is_address(organizer):
+            raise BlockchainUnavailable("Contract returned an invalid organizer address")
+        return Web3.to_checksum_address(organizer)
+    except BlockchainUnavailable:
+        raise
+    except Exception as error:
+        raise BlockchainUnavailable("Could not read organizer from the blockchain") from error
 
 
 def verify_purchase_transaction(

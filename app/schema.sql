@@ -111,3 +111,25 @@ CREATE TABLE IF NOT EXISTS staff_sessions (
     expires_at INTEGER NOT NULL,
     created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS organizer_auth_challenges (
+    challenge_hash TEXT PRIMARY KEY NOT NULL
+        CHECK (length(challenge_hash) = 64 AND challenge_hash NOT GLOB '*[^0-9a-f]*'),
+    expires_at INTEGER NOT NULL CHECK (expires_at > 0),
+    created_at INTEGER NOT NULL CHECK (created_at > 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_organizer_challenges_expiry
+    ON organizer_auth_challenges(expires_at);
+
+CREATE TABLE IF NOT EXISTS organizer_sessions (
+    token_hash TEXT PRIMARY KEY NOT NULL
+        CHECK (length(token_hash) = 64 AND token_hash NOT GLOB '*[^0-9a-f]*'),
+    wallet_address TEXT NOT NULL
+        CHECK (length(wallet_address) = 42 AND substr(wallet_address, 1, 2) = '0x'),
+    expires_at INTEGER NOT NULL CHECK (expires_at > 0),
+    created_at INTEGER NOT NULL CHECK (created_at > 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_organizer_sessions_expiry
+    ON organizer_sessions(expires_at);

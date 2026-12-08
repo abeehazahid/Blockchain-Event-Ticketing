@@ -15,6 +15,10 @@ let appConfig = null;
 let selectedEvent = null;
 let staffSessionToken = null;
 let staffWalletAddress = null;
+let organizerSessionToken = sessionStorage.getItem("organizerSessionToken");
+let organizerWalletAddress = null;
+let organizerEvents = [];
+let organizerCheckIns = [];
 let checkedTicket = null;
 let scannerControls = null;
 let isProcessingScan = false;
@@ -22,9 +26,13 @@ let isProcessingScan = false;
 const byId = (id) => document.getElementById(id);
 
 function setMessage(message, kind = "info") {
-  const element = byId("message");
-  element.textContent = message;
-  element.dataset.kind = kind;
+  ["message", "message-tools", "dashboard-alert"].forEach((id) => {
+    const element = byId(id);
+    if (!element) return;
+    element.textContent = message;
+    element.dataset.kind = kind;
+    if (id === "dashboard-alert") element.hidden = !message;
+  });
 }
 
 function setBusy(button, busy, busyText) {
@@ -146,12 +154,515 @@ async function postJson(url, body) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
+    cache: "no-store",
   });
   const data = await response.json();
   if (!response.ok && response.status !== 202) {
     throw new Error(data.error || data.message || `Request failed (${response.status})`);
   }
   return { response, data };
+}
+
+function clearOrganizerSession() {
+  organizerSessionToken = null;
+  organizerWalletAddress = null;
+  sessionStorage.removeItem("organizerSessionToken");
+  byId("organizer-status").textContent = "Organizer is not signed in.";
+  byId("organizer-sign-in").disabled = false;
+  byId("organizer-sign-out").disabled = true;
+  byId("organizer-gate").hidden = false;
+  byId("organizer-dashboard").hidden = true;
+}
+
+async function checkOrganizerSession() {
+  if (!organizerSessionToken) return null;
+  const response = await fetch("/api/organizer/session", {
+    headers: { Authorization: `Bearer ${organizerSessionToken}` },
+    cache: "no-store",
+  });
+  const data = await response.json();
+  if (!response.ok) {
+    if (response.status === 401 || response.status === 403) clearOrganizerSession();
+    throw new Error(data.error || `Organizer session check failed (${response.status})`);
+  }
+  organizerWalletAddress = data.wallet_address;
+  byId("organizer-status").textContent = `Signed in as organizer: ${organizerWalletAddress}`;
+  byId("sidebar-organizer-wallet").textContent = shortWallet(organizerWalletAddress);
+  byId("dashboard-organizer-wallet").textContent = shortWallet(organizerWalletAddress);
+  byId("organizer-sign-in").disabled = true;
+  byId("organizer-sign-out").disabled = false;
+  byId("organizer-gate").hidden = true;
+  byId("organizer-dashboard").hidden = false;
+  return data;
+}
+
+async function restoreOrganizerSession() {
+  if (!organizerSessionToken) return;
+  try {
+    await checkOrganizerSession();
+    await loadOrganizerDashboard();
+  } catch (error) {
+    byId("organizer-status").textContent = error.message;
+  }
+}
+
+async function signInOrganizer() {
+  const button = byId("organizer-sign-in");
+  setBusy(button, true, "Verifying organizer wallet…");
+  try {
+    await loadConfig();
+    const { signer } = await connectWallet();
+    const { data: challenge } = await postJson("/api/organizer/challenge", {});
+    const signature = await signer.signMessage(challenge.message);
+    const { data: session } = await postJson("/api/organizer/verify-wallet", {
+      challenge: challenge.challenge,
+      signature,
+    });
+    organizerSessionToken = session.session_token;
+    sessionStorage.setItem("organizerSessionToken", organizerSessionToken);
+    await checkOrganizerSession();
+    await loadOrganizerDashboard();
+  } catch (error) {
+    if (error.code === 4001) {
+      byId("organizer-status").textContent = "MetaMask signature was rejected.";
+    } else {
+      byId("organizer-status").textContent = error.message;
+    }
+    if (!organizerWalletAddress) {
+      organizerSessionToken = null;
+      sessionStorage.removeItem("organizerSessionToken");
+      byId("organizer-sign-out").disabled = true;
+    }
+  } finally {
+    setBusy(button, false);
+    if (organizerSessionToken && organizerWalletAddress) button.disabled = true;
+  }
+}
+
+async function signOutOrganizer(message = "Organizer is not signed in.") {
+  const token = organizerSessionToken;
+  clearOrganizerSession();
+  if (token) {
+    try {
+      await fetch("/api/organizer/logout", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+        cache: "no-store",
+      });
+    } catch (_error) {
+      // Clear the local credential even if the server cannot be reached.
+    }
+  }
+  byId("organizer-status").textContent = message;
+  byId("sidebar-organizer-wallet").textContent = "Not signed in";
+  byId("dashboard-organizer-wallet").textContent = "—";
+}
+
+function shortWallet(address) {
+  return typeof address === "string" && address.length > 12
+    ? `${address.slice(0, 6)}…${address.slice(-4)}`
+    : (address || "—");
+}
+
+function showDashboardView(name) {
+  document.querySelectorAll("[data-dashboard-panel]").forEach((panel) => {
+    panel.hidden = panel.dataset.dashboardPanel !== name;
+  });
+  document.querySelectorAll("[data-dashboard-view]").forEach((button) => {
+    const active = button.dataset.dashboardView === name;
+    button.classList.toggle("active", active);
+    if (active) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  });
+  const activeButton = document.querySelector(`[data-dashboard-view="${name}"]`);
+  byId("current-view-title").textContent = activeButton?.textContent.trim().slice(1).trim() || "Overview";
+  byId("organizer-dashboard").classList.remove("sidebar-open");
+  byId("sidebar-toggle").setAttribute("aria-expanded", "false");
+  window.scrollTo(0, 0);
+  if (name === "attendees" && byId("attendee-event-select").value) loadAttendeeReport().catch(showDashboardError);
+  if (name === "revenue") loadOrganizerRevenue().catch(showDashboardError);
+  if (name === "staff") loadStaffRoster().catch(showDashboardError);
+  if (name === "checkins") loadOrganizerCheckIns().catch(showDashboardError);
+}
+
+function showDashboardError(error) {
+  const message = error?.message || "Could not load dashboard information.";
+  setMessage(message, "error");
+}
+
+function setState(id, message, kind = "info") {
+  const element = byId(id);
+  element.textContent = message;
+  element.dataset.kind = kind;
+  element.classList.toggle("error", kind === "error");
+}
+
+async function organizerApiRequest(path, options = {}) {
+  if (!organizerSessionToken) throw new Error("Sign in with the organizer wallet to continue.");
+  const headers = new Headers(options.headers || {});
+  headers.set("Authorization", `Bearer ${organizerSessionToken}`);
+  if (options.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+  const response = await fetch(path, { ...options, headers, cache: "no-store" });
+  let data;
+  try { data = await response.json(); } catch (_error) { data = {}; }
+  if (response.status === 401 || response.status === 403) {
+    clearOrganizerSession();
+    byId("organizer-status").textContent = data.error || "Your organizer session expired or was revoked. Sign in again.";
+    throw new Error(data.error || "Organizer session expired. Sign in again.");
+  }
+  if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
+  return data;
+}
+
+function makeCell(row, value, className = "") {
+  const cell = document.createElement("td");
+  cell.textContent = value == null || value === "" ? "—" : String(value);
+  if (className) cell.className = className;
+  row.append(cell);
+  return cell;
+}
+
+function makeRow(body, values) {
+  const row = document.createElement("tr");
+  values.forEach((value) => makeCell(row, value));
+  body.append(row);
+  return row;
+}
+
+function formatWeiAsEth(wei) {
+  try { return `${ethers.formatEther(BigInt(wei))} ETH`; }
+  catch (_error) { return "Unavailable"; }
+}
+
+function formatCount(value) {
+  try { return BigInt(value).toLocaleString(); }
+  catch (_error) { return String(value ?? "—"); }
+}
+
+function fillEventSelectors() {
+  ["attendee-event-select", "checkin-event-filter"].forEach((id) => {
+    const select = byId(id);
+    const selected = select.value;
+    const first = select.options[0];
+    select.replaceChildren(first);
+    organizerEvents.forEach((event) => {
+      const option = document.createElement("option");
+      option.value = String(event.event_id);
+      option.textContent = `${event.title} · ${event.event_date}`;
+      select.append(option);
+    });
+    if ([...select.options].some((option) => option.value === selected)) select.value = selected;
+  });
+}
+
+function renderOverviewEvents() {
+  const list = byId("overview-events-list");
+  list.replaceChildren();
+  if (!organizerEvents.length) {
+    setState("overview-events-state", "No events have been created yet.");
+    return;
+  }
+  setState("overview-events-state", "Showing your latest events.");
+  organizerEvents.slice(0, 4).forEach((event) => {
+    const item = document.createElement("article");
+    item.className = "compact-event";
+    const copy = document.createElement("div");
+    const title = document.createElement("strong");
+    title.textContent = event.title;
+    const details = document.createElement("span");
+    details.textContent = `${event.event_date} · ${event.location}`;
+    copy.append(title, details);
+    const issued = document.createElement("span");
+    issued.className = "compact-event-count";
+    issued.textContent = `${event.tickets_sold} issued`;
+    item.append(copy, issued);
+    list.append(item);
+  });
+}
+
+function renderOrganizerEvents() {
+  const list = byId("organizer-event-list");
+  list.replaceChildren();
+  if (!organizerEvents.length) {
+    setState("organizer-events-state", "No events found. Use Create Event to add the first one.");
+    return;
+  }
+  setState("organizer-events-state", `${organizerEvents.length} event${organizerEvents.length === 1 ? "" : "s"} loaded from the contract and SQLite.`);
+  organizerEvents.forEach((event) => {
+    const card = document.createElement("article");
+    card.className = "event-card";
+    const heading = document.createElement("div");
+    heading.className = "event-card-heading";
+    const titleWrap = document.createElement("div");
+    const title = document.createElement("h2");
+    title.textContent = event.title;
+    const subtitle = document.createElement("p");
+    subtitle.textContent = `${event.event_date} · ${event.location}`;
+    titleWrap.append(title, subtitle);
+    const id = document.createElement("span");
+    id.className = "event-id-pill";
+    id.textContent = `Event ${event.event_id}`;
+    heading.append(titleWrap, id);
+    const description = document.createElement("p");
+    description.className = "event-description";
+    description.textContent = event.description || "No description provided.";
+    const stats = document.createElement("div");
+    stats.className = "event-stats";
+    [
+      ["Price", formatWeiAsEth(event.ticket_price_wei)],
+      ["Capacity", event.maximum_capacity],
+      ["Tickets issued", `${event.tickets_sold} / ${event.maximum_capacity}`],
+      ["Remaining", event.remaining_capacity],
+    ].forEach(([label, value]) => {
+      const metric = document.createElement("div");
+      const key = document.createElement("span");
+      key.textContent = label;
+      const val = document.createElement("strong");
+      val.textContent = String(value);
+      metric.append(key, val);
+      stats.append(metric);
+    });
+    const note = document.createElement("p");
+    note.className = "subtle-note";
+    note.textContent = "Tickets issued may include complimentary tickets; this is not the paid ticket count.";
+    const actions = document.createElement("div");
+    actions.className = "form-actions";
+    const edit = document.createElement("button");
+    edit.type = "button";
+    edit.className = "button-secondary";
+    edit.textContent = "Edit details";
+    edit.addEventListener("click", () => openEventEdit(event));
+    actions.append(edit);
+    card.append(heading, description, stats, note, actions);
+    list.append(card);
+  });
+}
+
+async function loadOrganizerEvents() {
+  setState("organizer-events-state", "Loading events…");
+  setState("overview-events-state", "Loading event summary…");
+  byId("metric-event-count").textContent = "—";
+  byId("organizer-event-list").replaceChildren();
+  byId("overview-events-list").replaceChildren();
+  let data;
+  try { data = await organizerApiRequest("/api/organizer/events"); }
+  catch (error) {
+    organizerEvents = [];
+    fillEventSelectors();
+    setState("organizer-events-state", error.message, "error");
+    setState("overview-events-state", error.message, "error");
+    throw error;
+  }
+  if (!Array.isArray(data)) throw new Error("Organizer event response was not a list.");
+  organizerEvents = data;
+  byId("metric-event-count").textContent = String(data.length);
+  fillEventSelectors();
+  renderOrganizerEvents();
+  renderOverviewEvents();
+  return data;
+}
+
+function openEventEdit(event) {
+  byId("edit-event-id").value = event.event_id;
+  byId("edit-event-title").value = event.title || "";
+  byId("edit-event-date").value = event.event_date || "";
+  byId("edit-event-location").value = event.location || "";
+  byId("edit-event-description").value = event.description || "";
+  byId("event-edit-status").textContent = "Only display details are editable; price and capacity stay on-chain.";
+  byId("event-edit-panel").hidden = false;
+  byId("event-edit-panel").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+async function saveEventEdit(event) {
+  event.preventDefault();
+  const button = byId("save-event-edit");
+  setBusy(button, true, "Saving details…");
+  byId("event-edit-status").textContent = "";
+  try {
+    const eventId = byId("edit-event-id").value;
+    await organizerApiRequest(`/api/organizer/events/${encodeURIComponent(eventId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        title: byId("edit-event-title").value.trim(),
+        event_date: byId("edit-event-date").value,
+        location: byId("edit-event-location").value.trim(),
+        description: byId("edit-event-description").value.trim(),
+      }),
+    });
+    await loadOrganizerEvents();
+    byId("event-edit-panel").hidden = true;
+    setMessage("Event display details updated.", "success");
+  } catch (error) {
+    byId("event-edit-status").textContent = error.message;
+    byId("event-edit-status").dataset.kind = "error";
+  } finally { setBusy(button, false); }
+}
+
+async function loadOrganizerRevenue() {
+  setState("revenue-state", "Loading verified purchase records…");
+  byId("revenue-total-eth").textContent = "—";
+  byId("revenue-total-wei").textContent = "Loading verified sales…";
+  byId("revenue-paid-tickets").textContent = "—";
+  byId("revenue-purchase-count").textContent = "—";
+  byId("metric-paid-tickets").textContent = "—";
+  byId("metric-gross-revenue").textContent = "—";
+  byId("metric-gross-wei").textContent = "Verified purchase total";
+  byId("revenue-body").replaceChildren();
+  let report;
+  try { report = await organizerApiRequest("/api/organizer/revenue"); }
+  catch (error) { setState("revenue-state", error.message, "error"); throw error; }
+  byId("revenue-total-eth").textContent = formatWeiAsEth(report.total_gross_revenue_wei);
+  byId("revenue-total-wei").textContent = `${report.total_gross_revenue_wei} wei · gross verified payments`;
+  byId("revenue-paid-tickets").textContent = formatCount(report.total_paid_tickets);
+  byId("revenue-purchase-count").textContent = formatCount(report.total_verified_purchases);
+  byId("metric-paid-tickets").textContent = formatCount(report.total_paid_tickets);
+  byId("metric-gross-revenue").textContent = formatWeiAsEth(report.total_gross_revenue_wei);
+  byId("metric-gross-wei").textContent = `${report.total_gross_revenue_wei} wei · gross sales`;
+  const body = byId("revenue-body");
+  body.replaceChildren();
+  byId("event-revenue-detail").hidden = true;
+  (report.events || []).forEach((item) => {
+    const row = document.createElement("tr");
+    const nameCell = document.createElement("td");
+    const detailButton = document.createElement("button");
+    detailButton.type = "button";
+    detailButton.className = "table-link";
+    detailButton.textContent = `${item.event_title} (#${item.event_id})`;
+    detailButton.addEventListener("click", async () => {
+      const detail = byId("event-revenue-detail");
+      detail.hidden = false;
+      detail.textContent = "Loading event revenue…";
+      try {
+        const eventReport = await organizerApiRequest(`/api/organizer/events/${encodeURIComponent(item.event_id)}/revenue`);
+        detail.textContent = `${eventReport.event_title}: ${eventReport.gross_revenue_wei} wei gross from ${eventReport.paid_ticket_quantity} paid tickets and ${eventReport.verified_purchase_count} verified purchases.`;
+      } catch (error) { detail.textContent = error.message; }
+    });
+    nameCell.append(detailButton);
+    row.append(nameCell);
+    [item.gross_revenue_wei, formatCount(item.paid_ticket_quantity), formatCount(item.verified_purchase_count)]
+      .forEach((value) => makeCell(row, value));
+    body.append(row);
+  });
+  setState("revenue-state", report.events?.length ? "Revenue reflects verified purchases only." : "No verified purchases yet.");
+  return report;
+}
+
+async function loadAttendeeReport() {
+  const eventId = byId("attendee-event-select").value;
+  const body = byId("attendee-report-body");
+  body.replaceChildren();
+  byId("attendee-report-summary").hidden = true;
+  if (!eventId) { setState("attendee-report-state", "Choose an event to load its report."); return; }
+  setState("attendee-report-state", "Verifying ticket records on the blockchain…");
+  let report;
+  try { report = await organizerApiRequest(`/api/organizer/events/${encodeURIComponent(eventId)}/attendees`); }
+  catch (error) { setState("attendee-report-state", error.message, "error"); throw error; }
+  const summary = report.summary || {};
+  byId("attendee-report-summary").textContent = `Tickets issued: ${summary.total_tickets_sold ?? "—"} · Claimed: ${summary.claimed_tickets ?? "—"} · Checked in: ${summary.checked_in_tickets ?? "—"} · Not checked in: ${summary.not_checked_in_tickets ?? "—"}`;
+  byId("attendee-report-summary").hidden = false;
+  (report.tickets || []).forEach((ticket) => makeRow(body, [
+    ticket.ticket_id,
+    ticket.claim_status === "claimed" ? (ticket.attendee_name || "Claimed") : "Not claimed",
+    ticket.purchaser_wallet_address,
+    ticket.claim_status,
+    ticket.check_in_status,
+  ]));
+  setState("attendee-report-state", report.tickets?.length ? `${report.event_title}: ${report.tickets.length} ticket records. Email addresses are hidden in this view.` : "No ticket records are available for this event.");
+}
+
+async function loadStaffRoster() {
+  setState("staff-roster-state", "Checking current on-chain staff authorization…");
+  byId("staff-roster-list").replaceChildren();
+  let result;
+  try { result = await organizerApiRequest("/api/organizer/staff"); }
+  catch (error) { setState("staff-roster-state", error.message, "error"); throw error; }
+  const list = byId("staff-roster-list");
+  list.replaceChildren();
+  (result.staff_wallets || []).forEach((wallet) => {
+    const item = document.createElement("li");
+    const code = document.createElement("code");
+    code.textContent = wallet;
+    const badge = document.createElement("span");
+    badge.textContent = "Authorized";
+    badge.className = "status-badge success";
+    item.append(code, badge);
+    list.append(item);
+  });
+  setState("staff-roster-state", result.staff_wallets?.length ? `${result.staff_wallets.length} currently authorized wallet${result.staff_wallets.length === 1 ? "" : "s"}.` : "No staff wallets are currently authorized.");
+}
+
+function renderCheckIns(records) {
+  const body = byId("checkin-history-body");
+  body.replaceChildren();
+  records.forEach((record) => makeRow(body, [
+    record.ticket_id,
+    record.event_id,
+    record.staff_wallet_address,
+    record.transaction_hash,
+    record.block_timestamp,
+  ]));
+  setState("checkin-history-state", records.length ? `${records.length} blockchain-confirmed check-in${records.length === 1 ? "" : "s"}.` : "No successful check-ins found.");
+}
+
+async function loadOrganizerCheckIns(eventId = "") {
+  setState("checkin-history-state", "Loading on-chain check-in events…");
+  byId("checkin-history-body").replaceChildren();
+  const path = eventId
+    ? `/api/organizer/events/${encodeURIComponent(eventId)}/check-ins`
+    : "/api/organizer/check-ins";
+  let result;
+  try { result = await organizerApiRequest(path); }
+  catch (error) {
+    organizerCheckIns = [];
+    setState("checkin-history-state", error.message, "error");
+    if (!eventId) {
+      byId("metric-checkins").textContent = "—";
+      byId("overview-checkins-list").replaceChildren();
+      setState("overview-checkins-state", error.message, "error");
+    }
+    throw error;
+  }
+  organizerCheckIns = Array.isArray(result.check_ins) ? result.check_ins : [];
+  renderCheckIns(organizerCheckIns);
+  if (!eventId) {
+    byId("metric-checkins").textContent = organizerCheckIns.length.toLocaleString();
+    const recent = byId("overview-checkins-list");
+    recent.replaceChildren();
+    organizerCheckIns.slice(-5).reverse().forEach((record) => {
+      const item = document.createElement("div");
+      item.className = "activity-item";
+      const title = document.createElement("strong");
+      title.textContent = `Ticket ${record.ticket_id} checked in`;
+      const detail = document.createElement("span");
+      detail.textContent = `Event ${record.event_id} · ${record.block_timestamp}`;
+      item.append(title, detail);
+      recent.append(item);
+    });
+    setState("overview-checkins-state", organizerCheckIns.length ? `${organizerCheckIns.length} successful check-ins recorded on-chain.` : "No check-ins recorded yet.");
+  } else {
+    renderCheckIns(organizerCheckIns);
+  }
+}
+
+async function loadOrganizerDashboard() {
+  const jobs = [
+    ["events", loadOrganizerEvents],
+    ["revenue", loadOrganizerRevenue],
+    ["check-ins", () => loadOrganizerCheckIns()],
+  ];
+  const results = await Promise.allSettled(jobs.map(([, load]) => load()));
+  results.forEach((result, index) => {
+    if (result.status === "rejected") {
+      const [name] = jobs[index];
+      const message = `${name[0].toUpperCase()}${name.slice(1)} could not be loaded: ${result.reason?.message || "request failed"}`;
+      setMessage(message, "error");
+      if (name === "events") {
+        setState("organizer-events-state", message, "error");
+        setState("overview-events-state", message, "error");
+      } else if (name === "revenue") setState("revenue-state", message, "error");
+      else setState("overview-checkins-state", message, "error");
+    }
+  });
 }
 
 function getEventFormDetails() {
@@ -208,6 +719,7 @@ async function createEvent(event) {
     setMessage("Event created and its display details were saved.", "success");
     await loadEvents();
     await refreshSaleInfo();
+    if (organizerSessionToken) await loadOrganizerEvents().catch(showDashboardError);
   } catch (error) {
     const hash = byId("event-transaction-hash").value;
     setMessage(`${error.message}${hash ? ` · Event transaction: ${hash}. Use the retry button if it was mined.` : ""}`, "error");
@@ -225,6 +737,7 @@ async function retrySaveEventDetails() {
     setMessage("Event details verified and saved.", "success");
     await loadEvents();
     await refreshSaleInfo();
+    if (organizerSessionToken) await loadOrganizerEvents().catch(showDashboardError);
   } catch (error) {
     setMessage(error.message, "error");
   } finally {
@@ -266,6 +779,7 @@ async function changeStaffAuthorization(authorized) {
   setMessage("Staff authorization transaction is waiting for confirmation…");
   await transaction.wait();
   setMessage(authorized ? "Staff wallet authorized on-chain." : "Staff wallet authorization removed on-chain.", "success");
+  await loadStaffRoster().catch(showDashboardError);
 }
 
 async function authorizeStaffForm(event) {
@@ -463,6 +977,7 @@ async function checkInOnChain() {
     checkedTicket = null;
     byId("confirm-check-in").hidden = true;
     byId("staff-ticket-details").replaceChildren();
+    if (organizerSessionToken) await loadOrganizerCheckIns().catch(showDashboardError);
   } catch (error) {
     byId("staff-status").textContent = error.code === 4001
       ? "MetaMask transaction was rejected. The ticket was not checked in."
@@ -649,6 +1164,76 @@ byId("connect-wallet").addEventListener("click", async () => {
   }
 });
 
+byId("organizer-sign-in").addEventListener("click", signInOrganizer);
+byId("organizer-sign-out").addEventListener("click", () => signOutOrganizer());
+
+async function openRole(role) {
+  const pages = { buyer: "buyer-page", staff: "staff-page", organizer: "organizer-page" };
+  if (!pages[role]) return;
+  byId("role-landing").hidden = true;
+  Object.entries(pages).forEach(([key, id]) => { byId(id).hidden = key !== role; });
+  window.scrollTo(0, 0);
+  if (role === "organizer" && organizerSessionToken) {
+    byId("organizer-status").textContent = "Checking organizer session…";
+    try {
+      await checkOrganizerSession();
+      await loadOrganizerDashboard();
+    } catch (error) {
+      byId("organizer-status").textContent = error.message;
+    }
+  }
+  if (role === "buyer") loadEvents().catch((error) => setMessage(error.message, "error"));
+}
+
+function returnToRoleLanding(event) {
+  if (event) event.preventDefault();
+  ["buyer-page", "staff-page", "organizer-page"].forEach((id) => { byId(id).hidden = true; });
+  byId("role-landing").hidden = false;
+  window.scrollTo(0, 0);
+}
+
+document.querySelectorAll("[data-open-role]").forEach((button) => {
+  button.addEventListener("click", () => openRole(button.dataset.openRole));
+});
+document.querySelectorAll("[data-back-roles]").forEach((button) => {
+  button.addEventListener("click", returnToRoleLanding);
+});
+byId("staff-connect-wallet").addEventListener("click", async () => {
+  const button = byId("staff-connect-wallet");
+  setBusy(button, true, "Connecting MetaMask…");
+  try {
+    await loadConfig();
+    const { signer } = await connectWallet();
+    byId("staff-status").textContent = `Connected wallet ${await signer.getAddress()}. Sign in to verify staff authorization.`;
+  } catch (error) {
+    byId("staff-status").textContent = error.message;
+  } finally { setBusy(button, false); }
+});
+
+document.querySelectorAll("[data-dashboard-view]").forEach((button) => {
+  button.addEventListener("click", () => showDashboardView(button.dataset.dashboardView));
+});
+document.querySelectorAll("[data-go-view]").forEach((button) => {
+  button.addEventListener("click", (event) => {
+    event.preventDefault();
+    showDashboardView(button.dataset.goView);
+  });
+});
+byId("sidebar-toggle").addEventListener("click", () => {
+  const layout = byId("organizer-dashboard");
+  const open = layout.classList.toggle("sidebar-open");
+  byId("sidebar-toggle").setAttribute("aria-expanded", String(open));
+});
+byId("event-edit-form").addEventListener("submit", saveEventEdit);
+byId("cancel-event-edit").addEventListener("click", () => { byId("event-edit-panel").hidden = true; });
+byId("attendee-event-select").addEventListener("change", () => loadAttendeeReport().catch((error) => setState("attendee-report-state", error.message, "error")));
+byId("checkin-event-filter").addEventListener("change", () => loadOrganizerCheckIns(byId("checkin-event-filter").value).catch((error) => setState("checkin-history-state", error.message, "error")));
+document.querySelectorAll("[data-load-revenue]").forEach((button) => button.addEventListener("click", () => loadOrganizerRevenue().catch(showDashboardError)));
+document.querySelectorAll("[data-load-staff]").forEach((button) => button.addEventListener("click", () => loadStaffRoster().catch(showDashboardError)));
+document.querySelectorAll("[data-load-checkins]").forEach((button) => button.addEventListener("click", () => loadOrganizerCheckIns(byId("checkin-event-filter").value).catch(showDashboardError)));
+document.querySelectorAll("[data-refresh-dashboard]").forEach((button) => button.addEventListener("click", () => loadOrganizerDashboard()));
+document.querySelectorAll("[data-refresh-events]").forEach((button) => button.addEventListener("click", () => loadOrganizerEvents().catch(showDashboardError)));
+document.querySelectorAll("[data-refresh-attendees]").forEach((button) => button.addEventListener("click", () => loadAttendeeReport().catch(showDashboardError)));
 byId("event-form").addEventListener("submit", createEvent);
 byId("save-event-details").addEventListener("click", retrySaveEventDetails);
 byId("withdraw-funds").addEventListener("click", withdrawFunds);
@@ -672,6 +1257,19 @@ byId("claim-start-form").addEventListener("submit", requestClaimOtp);
 byId("claim-otp-form").addEventListener("submit", verifyClaimOtp);
 byId("refresh-events").addEventListener("click", () => loadEvents().catch((error) => setMessage(error.message, "error")));
 
-Promise.all([loadConfig(), loadEvents()])
-  .then(() => setMessage("Local ticketing app is ready."))
-  .catch((error) => setMessage(error.message, "error"));
+if (window.ethereum && typeof window.ethereum.on === "function") {
+  window.ethereum.on("accountsChanged", (accounts) => {
+    if (!organizerSessionToken) return;
+    const activeAccount = Array.isArray(accounts) && accounts.length ? accounts[0] : null;
+    if (!activeAccount || !organizerWalletAddress || activeAccount.toLowerCase() !== organizerWalletAddress.toLowerCase()) {
+      signOutOrganizer("MetaMask account changed. Organizer session was cleared; sign in again.");
+    }
+  });
+}
+
+Promise.allSettled([loadConfig(), loadEvents()]).then((results) => {
+  const configResult = results[0];
+  const eventResult = results[1];
+  if (configResult.status === "rejected") setMessage(configResult.reason.message, "error");
+  else if (eventResult.status === "rejected") setMessage(eventResult.reason.message, "error");
+});

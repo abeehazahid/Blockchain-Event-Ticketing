@@ -7,11 +7,16 @@ from unittest.mock import patch
 from web3.exceptions import TransactionNotFound
 
 from app.blockchain import (
+    BlockchainUnavailable,
     FailedTransactionError,
     TransactionPendingError,
     WrongChainError,
     WrongContractError,
     is_staff_authorized,
+    read_authorized_staff_from_chain,
+    read_check_in_history_from_chain,
+    read_event_ids_from_chain,
+    read_organizer_from_chain,
     verify_purchase_transaction,
 )
 
@@ -19,6 +24,7 @@ CONTRACT = "0x5fbdb2315678afecb367f032d93f642f64180aa3"
 OTHER_CONTRACT = "0x0000000000000000000000000000000000000002"
 PURCHASER = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
 TX_HASH = "0x" + "ab" * 32
+ORGANIZER = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
 
 
 class FakeCall:
@@ -27,6 +33,16 @@ class FakeCall:
 
     def call(self):
         return self.value
+
+
+class FakeEventLogQuery:
+    def __init__(self, logs):
+        self.logs = logs
+
+    def get_logs(self, from_block, argument_filters=None):
+        self.from_block = from_block
+        self.argument_filters = argument_filters
+        return self.logs
 
 
 class FakeEventParser:
@@ -48,6 +64,9 @@ class FakeContract:
             return FakeEventParser("TicketIssued")
 
     class Functions:
+        def organizer(self):
+            return FakeCall(ORGANIZER)
+
         def getEventPurchaseInfo(self, _event_id):
             return FakeCall((True, 50, 10, 2))
 
@@ -161,6 +180,204 @@ class BlockchainVerificationTests(unittest.TestCase):
         with patch("app.blockchain._connect", return_value=(None, CONTRACT, contract)):
             self.assertTrue(is_staff_authorized(PURCHASER, "http://localhost:8545", CONTRACT, 31337))
         self.assertEqual(calls, [PURCHASER])
+
+    def test_organizer_address_is_read_from_the_contract(self):
+        with patch(
+            "app.blockchain._connect", return_value=(None, CONTRACT, FakeContract())
+        ) as connect:
+            result = read_organizer_from_chain(
+                "http://localhost:8545", CONTRACT, expected_chain_id=31337
+            )
+        connect.assert_called_once_with(
+            "http://localhost:8545", CONTRACT, expected_chain_id=31337
+        )
+        self.assertEqual(result, ORGANIZER)
+
+    def test_organizer_getter_failure_becomes_blockchain_unavailable(self):
+        contract = SimpleNamespace(
+            functions=SimpleNamespace(
+                organizer=lambda: FakeCallError("getter unavailable")
+            )
+        )
+        with patch("app.blockchain._connect", return_value=(None, CONTRACT, contract)):
+            with self.assertRaises(BlockchainUnavailable):
+                read_organizer_from_chain("http://localhost:8545", CONTRACT, 31337)
+
+    def test_event_ids_are_enumerated_from_contract_creation_logs(self):
+        query = FakeEventLogQuery(
+            [
+                {"args": {"eventId": 42}},
+                {"args": {"eventId": 7}},
+                {"args": {"eventId": 42}},
+            ]
+        )
+        contract = SimpleNamespace(
+            events=SimpleNamespace(EventCreated=lambda: query)
+        )
+        with patch("app.blockchain._connect", return_value=(None, CONTRACT, contract)):
+            event_ids = read_event_ids_from_chain("http://localhost:8545", CONTRACT, 31337)
+        self.assertEqual(event_ids, ["7", "42"])
+        self.assertEqual(query.from_block, 0)
+
+    def test_event_log_failure_is_reported_as_blockchain_unavailable(self):
+        query = SimpleNamespace(
+            get_logs=lambda from_block: (_ for _ in ()).throw(RuntimeError("RPC error"))
+        )
+        contract = SimpleNamespace(events=SimpleNamespace(EventCreated=lambda: query))
+        with patch("app.blockchain._connect", return_value=(None, CONTRACT, contract)):
+            with self.assertRaises(BlockchainUnavailable):
+                read_event_ids_from_chain("http://localhost:8545", CONTRACT, 31337)
+
+    def test_staff_roster_deduplicates_logs_and_rechecks_current_mapping(self):
+        query = FakeEventLogQuery(
+            [
+                {"args": {"staff": ORGANIZER, "authorized": True}},
+                {"args": {"staff": ORGANIZER, "authorized": True}},
+                {"args": {"staff": PURCHASER, "authorized": True}},
+                {"args": {"staff": PURCHASER, "authorized": False}},
+                {"args": {"staff": OTHER_CONTRACT, "authorized": True}},
+            ]
+        )
+        calls = []
+
+        def current_authorization(wallet):
+            calls.append(wallet.lower())
+            return FakeCall(wallet.lower() == ORGANIZER.lower())
+
+        contract = SimpleNamespace(
+            events=SimpleNamespace(StaffAuthorizationChanged=lambda: query),
+            functions=SimpleNamespace(authorizedStaff=current_authorization),
+        )
+        with patch("app.blockchain._connect", return_value=(None, CONTRACT, contract)):
+            result = read_authorized_staff_from_chain(
+                "http://localhost:8545", CONTRACT, 31337
+            )
+
+        self.assertEqual(result, [ORGANIZER])
+        self.assertEqual(query.from_block, 0)
+        self.assertEqual(len(calls), 3)
+        self.assertIn(PURCHASER.lower(), calls)
+        self.assertIn(OTHER_CONTRACT.lower(), calls)
+
+    def test_staff_roster_rpc_or_mapping_failure_is_fail_closed(self):
+        failed_query = SimpleNamespace(
+            get_logs=lambda from_block: (_ for _ in ()).throw(RuntimeError("offline"))
+        )
+        contract = SimpleNamespace(
+            events=SimpleNamespace(StaffAuthorizationChanged=lambda: failed_query),
+            functions=SimpleNamespace(authorizedStaff=lambda _wallet: FakeCall(True)),
+        )
+        with patch("app.blockchain._connect", return_value=(None, CONTRACT, contract)):
+            with self.assertRaises(BlockchainUnavailable):
+                read_authorized_staff_from_chain("http://localhost:8545", CONTRACT, 31337)
+
+    def test_check_in_history_deduplicates_logs_filters_event_and_converts_utc_time(self):
+        duplicate_log = {
+            "address": CONTRACT,
+            "args": {"ticketId": 11, "eventId": 7, "staff": ORGANIZER},
+            "transactionHash": bytes.fromhex("ab" * 32),
+            "blockNumber": 20,
+            "logIndex": 3,
+        }
+        other_event_log = {
+            "address": CONTRACT,
+            "args": {"ticketId": 12, "eventId": 8, "staff": PURCHASER},
+            "transactionHash": bytes.fromhex("cd" * 32),
+            "blockNumber": 21,
+            "logIndex": 0,
+        }
+        query = FakeEventLogQuery([duplicate_log, dict(duplicate_log), other_event_log])
+        contract = SimpleNamespace(
+            events=SimpleNamespace(TicketCheckedIn=lambda: query)
+        )
+        web3 = SimpleNamespace(
+            eth=SimpleNamespace(
+                get_block=lambda number: {"timestamp": 1_700_000_000 + (number - 20)}
+            )
+        )
+        with patch("app.blockchain._connect", return_value=(web3, CONTRACT, contract)):
+            records = read_check_in_history_from_chain(
+                "http://localhost:8545", CONTRACT, 31337, event_id=7
+            )
+
+        self.assertEqual(query.from_block, 0)
+        self.assertEqual(query.argument_filters, {"eventId": 7})
+        self.assertEqual(len(records), 1)
+        self.assertEqual(
+            records[0],
+            {
+                "event_id": "7",
+                "ticket_id": "11",
+                "staff_wallet_address": ORGANIZER,
+                "transaction_hash": "0x" + "ab" * 32,
+                "block_number": 20,
+                "block_timestamp": "2023-11-14T22:13:20Z",
+            },
+        )
+
+    def test_check_in_history_rejects_wrong_contract_and_rpc_failures(self):
+        wrong_contract_query = FakeEventLogQuery([
+            {
+                "address": OTHER_CONTRACT,
+                "args": {"ticketId": 11, "eventId": 7, "staff": ORGANIZER},
+                "transactionHash": bytes.fromhex("ab" * 32),
+                "blockNumber": 20,
+                "logIndex": 3,
+            }
+        ])
+        contract = SimpleNamespace(
+            events=SimpleNamespace(TicketCheckedIn=lambda: wrong_contract_query)
+        )
+        web3 = SimpleNamespace(eth=SimpleNamespace(get_block=lambda _number: {"timestamp": 1}))
+        with patch("app.blockchain._connect", return_value=(web3, CONTRACT, contract)):
+            with self.assertRaises(BlockchainUnavailable):
+                read_check_in_history_from_chain("http://localhost:8545", CONTRACT, 31337)
+
+        failed_query = SimpleNamespace(
+            get_logs=lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("RPC offline"))
+        )
+        contract = SimpleNamespace(
+            events=SimpleNamespace(TicketCheckedIn=lambda: failed_query)
+        )
+        with patch("app.blockchain._connect", return_value=(web3, CONTRACT, contract)):
+            with self.assertRaises(BlockchainUnavailable):
+                read_check_in_history_from_chain("http://localhost:8545", CONTRACT, 31337)
+
+        query = FakeEventLogQuery([
+            {
+                "address": CONTRACT,
+                "args": {"ticketId": 11, "eventId": 7, "staff": ORGANIZER},
+                "transactionHash": bytes.fromhex("ab" * 32),
+                "blockNumber": 20,
+                "logIndex": 3,
+            }
+        ])
+        contract = SimpleNamespace(events=SimpleNamespace(TicketCheckedIn=lambda: query))
+        failed_timestamp = SimpleNamespace(
+            eth=SimpleNamespace(get_block=lambda _number: (_ for _ in ()).throw(RuntimeError("offline")))
+        )
+        with patch("app.blockchain._connect", return_value=(failed_timestamp, CONTRACT, contract)):
+            with self.assertRaises(BlockchainUnavailable):
+                read_check_in_history_from_chain("http://localhost:8545", CONTRACT, 31337)
+
+        query = FakeEventLogQuery([{"args": {"staff": ORGANIZER, "authorized": True}}])
+        failed_mapping = SimpleNamespace(
+            events=SimpleNamespace(StaffAuthorizationChanged=lambda: query),
+            functions=SimpleNamespace(
+                authorizedStaff=lambda _wallet: FakeCallError("mapping unavailable")
+            ),
+        )
+        with patch("app.blockchain._connect", return_value=(None, CONTRACT, failed_mapping)):
+            with self.assertRaises(BlockchainUnavailable):
+                read_authorized_staff_from_chain("http://localhost:8545", CONTRACT, 31337)
+
+
+class FakeCallError:
+    def __init__(self, message):
+        self.message = message
+
+    def call(self):
+        raise RuntimeError(self.message)
 
 
 if __name__ == "__main__":

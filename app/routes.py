@@ -11,11 +11,12 @@ import secrets
 import sqlite3
 import time
 from datetime import date
+from functools import wraps
 from pathlib import Path
 
 from eth_account import Account
 from eth_account.messages import encode_defunct
-from flask import Blueprint, current_app, jsonify, render_template, request, send_from_directory
+from flask import Blueprint, current_app, g, jsonify, render_template, request, send_from_directory
 import qrcode
 from qrcode.image.svg import SvgPathImage
 
@@ -25,10 +26,14 @@ from .blockchain import (
     FailedTransactionError,
     InvalidPurchaseTransaction,
     is_staff_authorized,
+    read_organizer_from_chain,
+    read_authorized_staff_from_chain,
+    read_check_in_history_from_chain,
     TransactionNotFoundError,
     TransactionPendingError,
     WrongChainError,
     WrongContractError,
+    read_event_ids_from_chain,
     read_event_purchase_info,
     read_ticket_from_chain,
     verify_event_creation_transaction,
@@ -43,6 +48,8 @@ DECIMAL_ID = re.compile(r"^(0|[1-9][0-9]*)$")
 TRANSACTION_HASH = re.compile(r"^0x[0-9a-fA-F]{64}$")
 STAFF_CHALLENGE_TTL_SECONDS = 120
 STAFF_SESSION_TTL_SECONDS = 600
+ORGANIZER_CHALLENGE_TTL_SECONDS = 120
+ORGANIZER_SESSION_TTL_SECONDS = 600
 
 
 def parse_id(value):
@@ -155,6 +162,19 @@ def staff_sign_in_message(challenge):
     )
 
 
+def organizer_sign_in_message(challenge):
+    """Bind organizer authentication to this app, chain, contract, and nonce."""
+    return "\n".join(
+        [
+            "Blockchain-Based Event Ticketing and Anti-Fraud System organizer authentication",
+            "Purpose: Sign in as the smart contract organizer",
+            f"Chain ID: {current_app.config['BLOCKCHAIN_CHAIN_ID']}",
+            f"Contract: {current_app.config['TICKETING_CONTRACT_ADDRESS'].lower()}",
+            f"One-time challenge nonce: {challenge}",
+        ]
+    )
+
+
 def bearer_session_hash():
     """Return a digest of the bearer token without retaining or logging its raw value."""
     authorization = request.headers.get("Authorization", "")
@@ -162,6 +182,46 @@ def bearer_session_hash():
     if scheme.lower() != "bearer" or not separator or not token:
         return None
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def organizer_session_required(view):
+    """Require a live organizer session and current on-chain organizer status."""
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        token_hash = bearer_session_hash()
+        if token_hash is None:
+            return jsonify(error="Organizer sign-in is required"), 401
+
+        db = get_db()
+        now = int(time.time())
+        session = db.execute(
+            "SELECT wallet_address, expires_at FROM organizer_sessions WHERE token_hash = ?",
+            (token_hash,),
+        ).fetchone()
+        if session is None or now >= session["expires_at"]:
+            db.execute("DELETE FROM organizer_sessions WHERE token_hash = ?", (token_hash,))
+            db.commit()
+            return jsonify(error="Organizer session is invalid or expired"), 401
+
+        try:
+            organizer_address = read_organizer_from_chain(
+                current_app.config["BLOCKCHAIN_RPC_URL"],
+                current_app.config["TICKETING_CONTRACT_ADDRESS"],
+                current_app.config["BLOCKCHAIN_CHAIN_ID"],
+            )
+        except (BlockchainUnavailable, WrongChainError) as error:
+            return transaction_error_response(error)
+
+        if session["wallet_address"].lower() != organizer_address.lower():
+            db.execute("DELETE FROM organizer_sessions WHERE token_hash = ?", (token_hash,))
+            db.commit()
+            return jsonify(error="Organizer session is no longer authorized"), 403
+
+        g.organizer_wallet_address = organizer_address
+        g.organizer_session_token_hash = token_hash
+        return view(*args, **kwargs)
+
+    return wrapped
 
 
 def existing_purchase_response(db, transaction_hash):
@@ -802,6 +862,574 @@ def verify_claim_otp():
         ticket_id=str(ticket_id),
         qr_token=qr_token,
         qr_code=qr_data_url,
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@api.post("/api/organizer/challenge")
+def create_organizer_challenge():
+    """Create a short-lived organizer nonce; this does not authenticate a wallet."""
+    challenge = secrets.token_urlsafe(32)
+    challenge_hash = hashlib.sha256(challenge.encode("utf-8")).hexdigest()
+    now = int(time.time())
+    db = get_db()
+    db.execute("DELETE FROM organizer_auth_challenges WHERE expires_at <= ?", (now,))
+    db.execute("DELETE FROM organizer_sessions WHERE expires_at <= ?", (now,))
+    db.execute(
+        "INSERT INTO organizer_auth_challenges (challenge_hash, expires_at, created_at) "
+        "VALUES (?, ?, ?)",
+        (challenge_hash, now + ORGANIZER_CHALLENGE_TTL_SECONDS, now),
+    )
+    db.commit()
+
+    response = jsonify(
+        challenge=challenge,
+        message=organizer_sign_in_message(challenge),
+        expires_in_seconds=ORGANIZER_CHALLENGE_TTL_SECONDS,
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@api.post("/api/organizer/verify-wallet")
+def verify_organizer_wallet():
+    """Consume a one-time signature and issue a session only to the contract owner."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error="A one-time challenge and signature are required"), 400
+    challenge = data.get("challenge", "")
+    if not isinstance(challenge, str) or not 20 <= len(challenge) <= 100:
+        return jsonify(error="A valid one-time challenge is required"), 400
+
+    challenge_hash = hashlib.sha256(challenge.encode("utf-8")).hexdigest()
+    db = get_db()
+    try:
+        # Consume the nonce in a short write transaction. The RPC read below is
+        # deliberately outside this transaction so it cannot hold SQLite's lock.
+        db.execute("BEGIN IMMEDIATE")
+        now = int(time.time())
+        stored = db.execute(
+            "SELECT expires_at FROM organizer_auth_challenges WHERE challenge_hash = ?",
+            (challenge_hash,),
+        ).fetchone()
+        if stored is None or now >= stored["expires_at"]:
+            db.execute(
+                "DELETE FROM organizer_auth_challenges WHERE challenge_hash = ?",
+                (challenge_hash,),
+            )
+            db.commit()
+            return jsonify(error="Organizer sign-in challenge is invalid or expired"), 401
+
+        db.execute(
+            "DELETE FROM organizer_auth_challenges WHERE challenge_hash = ?",
+            (challenge_hash,),
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    signature = data.get("signature")
+    if not isinstance(signature, str) or not signature:
+        return jsonify(error="A signature is required"), 400
+
+    message = organizer_sign_in_message(challenge)
+    try:
+        recovered_wallet = Account.recover_message(
+            encode_defunct(text=message), signature=signature
+        )
+    except Exception:
+        return jsonify(error="Organizer wallet signature is invalid"), 401
+
+    try:
+        organizer_address = read_organizer_from_chain(
+            current_app.config["BLOCKCHAIN_RPC_URL"],
+            current_app.config["TICKETING_CONTRACT_ADDRESS"],
+            current_app.config["BLOCKCHAIN_CHAIN_ID"],
+        )
+    except (BlockchainUnavailable, WrongChainError) as error:
+        return transaction_error_response(error)
+
+    if recovered_wallet.lower() != organizer_address.lower():
+        return jsonify(error="This wallet is not the contract organizer"), 403
+
+    session_token = secrets.token_urlsafe(32)
+    session_token_hash = hashlib.sha256(session_token.encode("utf-8")).hexdigest()
+    session_created_at = int(time.time())
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute(
+            "INSERT INTO organizer_sessions (token_hash, wallet_address, expires_at, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                session_token_hash,
+                organizer_address,
+                session_created_at + ORGANIZER_SESSION_TTL_SECONDS,
+                session_created_at,
+            ),
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    response = jsonify(
+        session_token=session_token,
+        wallet_address=organizer_address,
+        expires_in_seconds=ORGANIZER_SESSION_TTL_SECONDS,
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@api.get("/api/organizer/session")
+@organizer_session_required
+def organizer_session_status():
+    """Return the wallet authenticated by the server-side organizer session."""
+    response = jsonify(authenticated=True, wallet_address=g.organizer_wallet_address)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@api.post("/api/organizer/logout")
+def organizer_logout():
+    """Revoke the caller's organizer session without accepting a wallet address."""
+    token_hash = bearer_session_hash()
+    if token_hash is None:
+        return jsonify(error="Organizer sign-in is required"), 401
+    db = get_db()
+    db.execute("DELETE FROM organizer_sessions WHERE token_hash = ?", (token_hash,))
+    db.commit()
+    response = jsonify(message="Organizer session ended")
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@api.get("/api/organizer/events")
+@organizer_session_required
+def organizer_list_events():
+    """List contract-created events with SQLite display text and live sale data."""
+    db = get_db()
+    try:
+        chain_event_ids = read_event_ids_from_chain(
+            current_app.config["BLOCKCHAIN_RPC_URL"],
+            current_app.config["TICKETING_CONTRACT_ADDRESS"],
+            current_app.config["BLOCKCHAIN_CHAIN_ID"],
+        )
+    except (BlockchainUnavailable, WrongChainError) as error:
+        return transaction_error_response(error)
+
+    rows = db.execute(
+        "SELECT event_id, title, description, event_date, location "
+        "FROM events ORDER BY event_date, event_id"
+    ).fetchall()
+    metadata_by_id = {row["event_id"]: row for row in rows}
+    chain_ids = set(chain_event_ids)
+    if set(metadata_by_id) != chain_ids:
+        return jsonify(error="SQLite event metadata does not match contract events"), 409
+
+    result = []
+    for event_id in chain_event_ids:
+        try:
+            sale = read_event_purchase_info(
+                event_id,
+                current_app.config["BLOCKCHAIN_RPC_URL"],
+                current_app.config["TICKETING_CONTRACT_ADDRESS"],
+                current_app.config["BLOCKCHAIN_CHAIN_ID"],
+            )
+        except (BlockchainUnavailable, WrongChainError) as error:
+            return transaction_error_response(error)
+        if sale is None:
+            return jsonify(error="A logged event is missing from the configured contract"), 409
+
+        row = metadata_by_id[event_id]
+        result.append(
+            {
+                "event_id": row["event_id"],
+                "title": row["title"],
+                "description": row["description"],
+                "event_date": row["event_date"],
+                "location": row["location"],
+                "ticket_price_wei": sale["ticket_price_wei"],
+                "maximum_capacity": sale["max_capacity"],
+                "tickets_sold": sale["tickets_sold"],
+                "remaining_capacity": sale["tickets_available"],
+            }
+        )
+    return jsonify(result)
+
+
+@api.get("/api/organizer/staff")
+@organizer_session_required
+def organizer_staff_roster():
+    """Return staff wallets found in contract history and still authorized now."""
+    try:
+        staff_wallets = read_authorized_staff_from_chain(
+            current_app.config["BLOCKCHAIN_RPC_URL"],
+            current_app.config["TICKETING_CONTRACT_ADDRESS"],
+            current_app.config["BLOCKCHAIN_CHAIN_ID"],
+        )
+    except (BlockchainUnavailable, WrongChainError) as error:
+        return transaction_error_response(error)
+
+    response = jsonify(staff_wallets=staff_wallets)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@api.get("/api/organizer/check-ins")
+@organizer_session_required
+def organizer_check_in_history():
+    """Return complete, on-chain check-in history for all events."""
+    try:
+        check_ins = read_check_in_history_from_chain(
+            current_app.config["BLOCKCHAIN_RPC_URL"],
+            current_app.config["TICKETING_CONTRACT_ADDRESS"],
+            current_app.config["BLOCKCHAIN_CHAIN_ID"],
+        )
+    except (BlockchainUnavailable, WrongChainError) as error:
+        return transaction_error_response(error)
+
+    response = jsonify(check_ins=check_ins)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@api.get("/api/organizer/events/<event_id>/check-ins")
+@organizer_session_required
+def organizer_event_check_in_history(event_id):
+    """Return on-chain check-ins for one existing SQLite event."""
+    numeric_id = parse_id(event_id)
+    if numeric_id is None:
+        return jsonify(error="Event ID must be a decimal uint256"), 400
+    canonical_event_id = str(numeric_id)
+    event = get_db().execute(
+        "SELECT event_id FROM events WHERE event_id = ?", (canonical_event_id,)
+    ).fetchone()
+    if event is None:
+        return jsonify(error="Event not found"), 404
+
+    try:
+        check_ins = read_check_in_history_from_chain(
+            current_app.config["BLOCKCHAIN_RPC_URL"],
+            current_app.config["TICKETING_CONTRACT_ADDRESS"],
+            current_app.config["BLOCKCHAIN_CHAIN_ID"],
+            event_id=numeric_id,
+        )
+    except (BlockchainUnavailable, WrongChainError) as error:
+        return transaction_error_response(error)
+
+    response = jsonify(event_id=canonical_event_id, check_ins=check_ins)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def organizer_revenue_data(event_id=None):
+    """Aggregate only consistent purchase records, using Python's unbounded ints."""
+    db = get_db()
+    configured_chain_id = current_app.config["BLOCKCHAIN_CHAIN_ID"]
+    configured_contract = current_app.config["TICKETING_CONTRACT_ADDRESS"].lower()
+    events = db.execute("SELECT event_id, title FROM events ORDER BY event_id").fetchall()
+    event_titles = {row["event_id"]: row["title"] for row in events}
+    if event_id is not None and event_id not in event_titles:
+        return None, (jsonify(error="Event not found"), 404)
+
+    totals = {
+        key: {"gross_revenue_wei": 0, "paid_ticket_quantity": 0, "verified_purchase_count": 0}
+        for key in event_titles
+        if event_id is None or key == event_id
+    }
+    query = (
+        "SELECT transaction_hash, chain_id, contract_address, event_id, "
+        "purchaser_wallet_address, quantity, total_paid_wei "
+        "FROM purchase_transactions"
+    )
+    parameters = ()
+    if event_id is not None:
+        query += " WHERE event_id = ?"
+        parameters = (event_id,)
+    query += " ORDER BY event_id, transaction_hash"
+    purchases = db.execute(query, parameters).fetchall()
+
+    def inconsistent(reason, purchase_event_id):
+        # Log only the type of inconsistency and event ID; never log wallet or attendee data.
+        logger.error(
+            "Organizer revenue report rejected inconsistent purchase data: event_id=%s reason=%s",
+            purchase_event_id,
+            reason,
+        )
+        return None, (
+            jsonify(error="Purchase records are inconsistent; revenue report is unavailable"),
+            409,
+        )
+
+    for purchase in purchases:
+        purchase_event_id = purchase["event_id"]
+        if purchase_event_id not in totals:
+            return inconsistent("event metadata missing", purchase_event_id)
+        if (
+            not isinstance(purchase["transaction_hash"], str)
+            or not TRANSACTION_HASH.fullmatch(purchase["transaction_hash"])
+        ):
+            return inconsistent("invalid transaction hash", purchase_event_id)
+        if purchase["chain_id"] != configured_chain_id:
+            return inconsistent("chain ID does not match configuration", purchase_event_id)
+        if (
+            not isinstance(purchase["contract_address"], str)
+            or purchase["contract_address"].lower() != configured_contract
+        ):
+            return inconsistent("contract address does not match configuration", purchase_event_id)
+        if (
+            not isinstance(purchase["purchaser_wallet_address"], str)
+            or not re.fullmatch(r"0x[0-9a-fA-F]{40}", purchase["purchaser_wallet_address"])
+        ):
+            return inconsistent("invalid purchaser wallet address", purchase_event_id)
+
+        quantity = purchase["quantity"]
+        if not isinstance(quantity, int) or quantity <= 0 or quantity > UINT256_MAX:
+            return inconsistent("invalid purchase quantity", purchase_event_id)
+
+        wei_text = purchase["total_paid_wei"]
+        if (
+            not isinstance(wei_text, str)
+            or not re.fullmatch(r"0|[1-9][0-9]*", wei_text)
+        ):
+            return inconsistent("invalid wei amount", purchase_event_id)
+        amount_wei = int(wei_text)
+        if amount_wei > UINT256_MAX:
+            return inconsistent("wei amount exceeds uint256", purchase_event_id)
+
+        linked = db.execute(
+            "SELECT COUNT(*) AS ticket_count, "
+            "SUM(CASE WHEN event_id <> ? OR lower(purchaser_wallet_address) "
+            "<> lower(?) THEN 1 ELSE 0 END) AS mismatch_count "
+            "FROM tickets WHERE purchase_transaction_hash = ?",
+            (
+                purchase_event_id,
+                purchase["purchaser_wallet_address"],
+                purchase["transaction_hash"],
+            ),
+        ).fetchone()
+        if linked["ticket_count"] != quantity or linked["mismatch_count"]:
+            return inconsistent("purchase quantity and linked ticket rows disagree", purchase_event_id)
+
+        totals[purchase_event_id]["gross_revenue_wei"] += amount_wei
+        totals[purchase_event_id]["paid_ticket_quantity"] += quantity
+        totals[purchase_event_id]["verified_purchase_count"] += 1
+
+    total_gross_revenue_wei = sum(row["gross_revenue_wei"] for row in totals.values())
+    total_paid_tickets = sum(row["paid_ticket_quantity"] for row in totals.values())
+    total_verified_purchases = sum(row["verified_purchase_count"] for row in totals.values())
+    breakdown = [
+        {
+            "event_id": key,
+            "event_title": event_titles[key],
+            **{name: str(value) if name == "gross_revenue_wei" else value
+               for name, value in totals[key].items()},
+        }
+        for key in sorted(totals, key=int)
+    ]
+    return {
+        "total_gross_revenue_wei": str(total_gross_revenue_wei),
+        "total_paid_tickets": total_paid_tickets,
+        "total_verified_purchases": total_verified_purchases,
+        "events": breakdown,
+    }, None
+
+
+@api.get("/api/organizer/revenue")
+@organizer_session_required
+def organizer_revenue_summary():
+    report, error = organizer_revenue_data()
+    if error is not None:
+        return error
+    response = jsonify(report)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@api.get("/api/organizer/events/<event_id>/revenue")
+@organizer_session_required
+def organizer_event_revenue(event_id):
+    numeric_id = parse_id(event_id)
+    if numeric_id is None:
+        return jsonify(error="Event ID must be a decimal uint256"), 400
+    canonical_event_id = str(numeric_id)
+    report, error = organizer_revenue_data(canonical_event_id)
+    if error is not None:
+        return error
+    event = report["events"][0]
+    response = jsonify(
+        event_id=event["event_id"],
+        event_title=event["event_title"],
+        gross_revenue_wei=event["gross_revenue_wei"],
+        paid_ticket_quantity=event["paid_ticket_quantity"],
+        verified_purchase_count=event["verified_purchase_count"],
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@api.patch("/api/organizer/events/<event_id>")
+@organizer_session_required
+def update_organizer_event(event_id):
+    """Update only an event's off-chain display fields after on-chain validation."""
+    numeric_id = parse_id(event_id)
+    if numeric_id is None:
+        return jsonify(error="Event ID must be a decimal uint256"), 400
+
+    data = request.get_json(silent=True)
+    allowed_fields = {"title", "description", "event_date", "location"}
+    if not isinstance(data, dict) or not data:
+        return jsonify(error="A non-empty JSON object of event details is required"), 400
+    unknown_fields = set(data) - allowed_fields
+    if unknown_fields:
+        return jsonify(error="Only title, description, event_date, and location may be edited"), 400
+
+    updates = {}
+    for field, value in data.items():
+        if not isinstance(value, str):
+            return jsonify(error=f"{field} must be text"), 400
+        value = value.strip()
+        if field == "title" and (not value or len(value) > 200):
+            return jsonify(error="Title must contain 1 to 200 characters"), 400
+        if field == "description" and len(value) > 5000:
+            return jsonify(error="Description must be at most 5000 characters"), 400
+        if field == "location" and (not value or len(value) > 200):
+            return jsonify(error="Location must contain 1 to 200 characters"), 400
+        if field == "event_date":
+            try:
+                parsed_date = date.fromisoformat(value)
+            except ValueError:
+                return jsonify(error="Event date must use YYYY-MM-DD format"), 400
+            if parsed_date.isoformat() != value:
+                return jsonify(error="Event date must use YYYY-MM-DD format"), 400
+        updates[field] = value
+
+    db = get_db()
+    event_id = str(numeric_id)
+    existing = db.execute(
+        "SELECT event_id FROM events WHERE event_id = ?", (event_id,)
+    ).fetchone()
+    if existing is None:
+        return jsonify(error="Event not found"), 404
+
+    try:
+        sale = read_event_purchase_info(
+            numeric_id,
+            current_app.config["BLOCKCHAIN_RPC_URL"],
+            current_app.config["TICKETING_CONTRACT_ADDRESS"],
+            current_app.config["BLOCKCHAIN_CHAIN_ID"],
+        )
+    except (BlockchainUnavailable, WrongChainError) as error:
+        return transaction_error_response(error)
+    if sale is None:
+        return jsonify(error="Event is not present on the configured contract"), 409
+
+    assignments = ", ".join(f"{field} = ?" for field in updates)
+    values = list(updates.values()) + [event_id]
+    db.execute(f"UPDATE events SET {assignments} WHERE event_id = ?", values)
+    db.commit()
+    updated = db.execute(
+        "SELECT event_id, title, description, event_date, location "
+        "FROM events WHERE event_id = ?",
+        (event_id,),
+    ).fetchone()
+    return jsonify(message="Event details updated", event=row_to_dict(updated))
+
+
+@api.get("/api/organizer/events/<event_id>/attendees")
+@organizer_session_required
+def organizer_event_attendees(event_id):
+    """Return private attendee rows with check-in state read from the contract."""
+    numeric_id = parse_id(event_id)
+    if numeric_id is None:
+        return jsonify(error="Event ID must be a decimal uint256"), 400
+
+    event_id = str(numeric_id)
+    db = get_db()
+    event = db.execute(
+        "SELECT event_id, title FROM events WHERE event_id = ?", (event_id,)
+    ).fetchone()
+    if event is None:
+        return jsonify(error="Event not found"), 404
+
+    try:
+        sale = read_event_purchase_info(
+            numeric_id,
+            current_app.config["BLOCKCHAIN_RPC_URL"],
+            current_app.config["TICKETING_CONTRACT_ADDRESS"],
+            current_app.config["BLOCKCHAIN_CHAIN_ID"],
+        )
+    except (BlockchainUnavailable, WrongChainError) as error:
+        return transaction_error_response(error)
+    if sale is None:
+        return jsonify(error="Event is not present on the configured contract"), 404
+
+    rows = db.execute(
+        "SELECT ticket_id, event_id, purchaser_wallet_address, attendee_name, "
+        "attendee_email, claim_status FROM tickets WHERE event_id = ? "
+        "ORDER BY length(ticket_id), ticket_id",
+        (event_id,),
+    ).fetchall()
+    total_tickets_sold = int(sale["tickets_sold"])
+    if len(rows) != total_tickets_sold:
+        return jsonify(error="SQLite ticket records do not match the contract total"), 409
+
+    tickets = []
+    checked_in_count = 0
+    claimed_count = 0
+    for row in rows:
+        try:
+            chain_ticket = read_ticket_from_chain(
+                row["ticket_id"],
+                current_app.config["BLOCKCHAIN_RPC_URL"],
+                current_app.config["TICKETING_CONTRACT_ADDRESS"],
+                current_app.config["BLOCKCHAIN_CHAIN_ID"],
+            )
+        except (BlockchainUnavailable, WrongChainError) as error:
+            return transaction_error_response(error)
+
+        if (
+            chain_ticket is None
+            or chain_ticket["event_id"] != numeric_id
+            or chain_ticket["purchaser"].lower()
+            != row["purchaser_wallet_address"].lower()
+        ):
+            return jsonify(error="SQLite and blockchain ticket records do not match"), 409
+
+        used = bool(chain_ticket["used"])
+        if used:
+            checked_in_count += 1
+        claimed = row["claim_status"] == "claimed"
+        if claimed:
+            if not row["attendee_name"] or not row["attendee_email"]:
+                return jsonify(error="Claimed ticket attendee details are inconsistent"), 409
+            claimed_count += 1
+
+        tickets.append(
+            {
+                "ticket_id": row["ticket_id"],
+                "event_id": row["event_id"],
+                "attendee_name": row["attendee_name"] if claimed else None,
+                "attendee_email": row["attendee_email"] if claimed else None,
+                "claim_status": row["claim_status"],
+                "purchaser_wallet_address": row["purchaser_wallet_address"],
+                "check_in_status": "checked_in" if used else "not_checked_in",
+            }
+        )
+
+    response = jsonify(
+        event_id=event_id,
+        event_title=event["title"],
+        summary={
+            "total_tickets_sold": total_tickets_sold,
+            "claimed_tickets": claimed_count,
+            "checked_in_tickets": checked_in_count,
+            "not_checked_in_tickets": total_tickets_sold - checked_in_count,
+        },
+        tickets=tickets,
     )
     response.headers["Cache-Control"] = "no-store"
     return response

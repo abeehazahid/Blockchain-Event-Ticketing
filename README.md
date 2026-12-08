@@ -1,185 +1,263 @@
 # Blockchain-Based Event Ticketing and Anti-Fraud System
 
-## Phase 1: Local Hardhat environment
+A university project that combines an Ethereum smart contract with a Flask web application to issue verifiable event tickets, let attendees claim tickets without a wallet, and prevent a ticket from being checked in more than once.
 
-This phase sets up a local blockchain on your computer. The local chain is free to use and uses test accounts with pretend ETH. Nothing is deployed to a public network.
+> **Development status:** This project is designed and tested for a local Hardhat network. It is not a production ticketing service. Local blockchain state is temporary and is lost when the Hardhat node is restarted.
 
-This project uses Hardhat 2 with JavaScript configuration. Install Node.js 22 LTS and npm before continuing. You can check that they are available by opening PowerShell and running:
+## Problem statement
 
-```powershell
-node --version
-npm --version
-```
+Paper tickets and screenshots can be copied, resold more than once, or reused at entry. A QR image by itself does not prove that a ticket is real or unused. This project uses an on-chain ticket record and one-time check-in state as the source of truth, while keeping attendee information in an off-chain database.
 
-Both commands should print a version number. If PowerShell says a command is not recognized, install Node.js from [nodejs.org](https://nodejs.org/) and reopen PowerShell.
+## Objectives
 
-## Install project dependencies
+- Issue unique tickets and record their purchaser wallet on-chain.
+- Accept native ETH payments on the local development chain and enforce event capacity in the contract.
+- Let a purchaser securely authorize an attendee to claim an individual ticket.
+- Verify attendee email ownership with a local-development OTP workflow.
+- Create an opaque QR credential and verify it against stored hashes and current contract state.
+- Require an authorized staff wallet to sign a check-in transaction; reject duplicate check-ins on-chain.
+- Give the contract organizer protected tools to manage event display details and review event, attendee, revenue, staff, and check-in information.
 
-Open PowerShell in this project folder and run:
+## Main features
 
-```powershell
-cd D:\Blockchain-Event-Ticketing
-npm install
-```
+- Role-separated landing page and Buyer, Staff, and Organizer interfaces.
+- Organizer creates priced, capacity-limited events using MetaMask; the event's public display fields are stored in SQLite.
+- Buyer purchases one or multiple tickets in a single MetaMask transaction. Flask verifies the mined transaction and its contract events before recording the purchase and ticket IDs.
+- Purchaser signs a wallet message before claim authorization codes are issued. Each code is unique to a ticket and stored only as a hash.
+- Attendee claim and OTP flow does not require MetaMask. In local development, the OTP is printed to the Flask terminal instead of being emailed.
+- A claimed ticket receives a QR containing a random token, not the sequential ticket ID or attendee details. Only the token hash is stored in SQLite.
+- Staff signs a one-time login challenge with MetaMask. Flask verifies that the wallet is currently authorized by the contract. Staff scans a QR or enters its token, checks attendee identity, and signs the contract check-in transaction in MetaMask.
+- Organizer wallet authentication uses a separate signed challenge and short-lived server-side bearer session. Protected organizer reports read sales/check-in/authorization state from the configured contract where required.
+- Organizer views event summaries, attendee reports, verified gross revenue, the current authorized staff roster, and on-chain check-in history.
 
-This installs the JavaScript development dependencies in `package.json`, including Hardhat and its ethers integration. npm also updates `package-lock.json` to record exact dependency versions.
-
-## Start the local blockchain
-
-In the same folder, run:
-
-```powershell
-npm run chain
-```
-
-Leave this PowerShell window open while using the local blockchain. Hardhat will print several test accounts and private keys, then listen for JSON-RPC requests at:
+## Architecture
 
 ```text
-http://127.0.0.1:8545
+Browser (vanilla HTML/CSS/JavaScript)
+  ├─ MetaMask + ethers.js: wallet signatures and user-signed transactions
+  ├─ QR scanner (@zxing/browser): reads the opaque attendee token
+  └─ Flask JSON/API routes
+       ├─ SQLite: event display details, verified purchase records,
+       │          attendee claim data, OTP challenges, and hashed sessions/tokens
+       └─ Web3.py read-only RPC access: validates configured chain/contract,
+          reads ticket/event state, verifies purchase receipts, and reads logs
+
+Hardhat local Ethereum network (chain ID 31337)
+  └─ Ticketing.sol: event price/capacity, ticket ownership, staff authorization,
+                    ETH purchases/withdrawal, and one-time check-in
 ```
 
-These accounts and keys are only for this local test network. Never use them on a public network or with real funds.
+Flask does not hold wallet private keys and does not sign blockchain transactions. The connected organizer, buyer, purchaser, or staff member signs applicable transactions/messages in MetaMask. SQLite is not a substitute for contract verification: purchase and entry checks validate relevant records against the configured contract.
 
-## Verify that it is running
+## Technology stack
 
-The startup output should show Hardhat's test accounts and the RPC address `http://127.0.0.1:8545`. To make a direct RPC check, open a second PowerShell window and run:
+| Area | Technology | Purpose |
+|---|---|---|
+| Smart contract | Solidity 0.8.28 | Ticket issuance, payments, capacity, staff authorization, and check-in rules |
+| Local chain and tooling | Hardhat 2, JavaScript, ethers.js | Local Ethereum JSON-RPC node, contract compilation, deployment, and Solidity tests |
+| Backend | Python, Flask, Web3.py | HTTP/API routes, signatures, transaction verification, and contract reads |
+| Database | SQLite | Event display details, verified purchase records, attendee claims, OTP challenges, and session/token hashes |
+| Browser | HTML, CSS, vanilla JavaScript | Buyer, attendee, staff, and organizer interfaces |
+| Wallet | MetaMask | Wallet signatures and user-authorized blockchain transactions |
+| QR | `@zxing/browser`, Python `qrcode` | Browser camera scanning and QR image generation |
+
+## Smart contract functionality
+
+`contracts/Ticketing.sol` uses the deploying wallet as the single organizer. The contract:
+
+- Creates events with a native ETH price in wei and a maximum capacity.
+- Sells multiple tickets per `purchaseTickets` transaction and generates sequential unique ticket IDs.
+- Stores each ticket's event, purchaser wallet, and used/check-in state on-chain.
+- Allows organizer-issued complimentary tickets while enforcing event capacity and unique IDs.
+- Lets only the organizer authorize/remove staff and withdraw collected ETH.
+- Allows only currently authorized staff wallets to check in a valid unused ticket, once.
+- Emits events used by Flask to verify purchases and reconstruct event, staff, and check-in history.
+
+The contract does **not** store attendee names, emails, claim codes, OTPs, or QR tokens.
+
+## Roles
+
+### Buyer and purchaser
+
+The buyer connects MetaMask, selects an event and quantity, and pays native ETH on chain 31337. After Flask verifies the transaction receipt and purchase events, the buyer can request per-ticket claim codes by signing a message with the purchaser wallet. The purchaser can share each code with its intended attendee.
+
+### Attendee
+
+The attendee supplies the ticket ID, claim code, name, and email, then verifies an OTP. No wallet is required. A successful claim stores the personal details in SQLite and returns a QR credential. The QR token is random and opaque; it is not a ticket ID or proof by itself.
+
+### Staff
+
+An organizer authorizes a staff wallet on chain. Staff connects that wallet and signs a short-lived challenge to obtain a short-lived session. For entry, staff scans or enters the QR token, checks the attendee's identity, then confirms a `checkIn(ticketId)` transaction signed by the staff wallet in MetaMask. The contract rejects unauthorized wallets and repeat check-ins.
+
+### Organizer
+
+The contract owner signs a one-time challenge to authenticate. Flask recovers the signer and compares it with the contract's current `organizer()` result. The browser keeps the short-lived bearer token in `sessionStorage`; SQLite stores only its SHA-256 hash. Organizer APIs require a valid session and recheck the current on-chain organizer identity.
+
+## Data storage
+
+SQLite schema version is currently **4**. `app/schema.sql` describes a fresh database; `app/migrations/001` through `004` upgrade older databases sequentially.
+
+- **On chain:** organizer, event existence/price/capacity/tickets-sold counters, ticket IDs and purchaser addresses, staff authorization, used-ticket state, payments, and contract events.
+- **SQLite:** event title/description/date/location, verified purchase transaction metadata, ticket-to-purchase links, attendee name/email and claim status, claim-code/QR-token hashes, OTP challenge hashes/state, and staff/organizer challenge and session hashes.
+- **Sensitive values:** raw challenge/session tokens are returned to the relevant browser only when issued; raw QR token is returned to the attendee. The database stores hashes. OTP is printed to the development terminal in this local-only workflow.
+- Ticket/event IDs and wei amounts are represented as decimal text where needed to avoid SQLite's signed 64-bit integer limit.
+
+`DATABASE_PATH` selects the SQLite file. If unset, Flask uses `instance/event_ticketing.sqlite3`. The application loads `.env` from the project root; an already-set process environment variable takes precedence. A relative `DATABASE_PATH` is resolved from the project root. The `init-db` command operates on the database selected by the current app configuration and applies pending migrations; always verify `DATABASE_PATH` before running it.
+
+The project has used a separate `instance/event_ticketing_current_contract_test.sqlite3` database for manual dashboard testing against the current local contract. The original `instance/event_ticketing.sqlite3` contains records from an earlier contract deployment. Both files are local data, are excluded from Git, and must not be merged blindly. The port 5000/database selection issue remains a separate follow-up; this README does not claim that issue is fixed.
+
+## Security mechanisms and limitations
+
+- Purchase verification checks configured chain ID and contract, transaction sender/target, successful mined receipt, purchase event values, issued ticket IDs, and contract ticket state before recording.
+- Organizer and staff authentication use cryptographically random, short-lived, single-use signed challenges. Session tokens are random bearer credentials; only SHA-256 hashes are stored server-side.
+- Organizer authorization is checked against the contract owner. Staff authorization is checked against the live contract mapping, including at check-in.
+- Claim codes and QR tokens are random and stored as hashes. QR tokens contain no attendee information or sequential ticket IDs.
+- OTP values are generated securely, hashed with the local `OTP_HASH_SECRET`, expire, have attempt limits, and are rate-limited/resend-throttled. Local OTP delivery is terminal output, not email verification.
+- Public event/ticket routes are kept separate from protected organizer/staff routes. Staff-only identity information is returned only after staff session validation.
+- The browser is not trusted as authorization: role selection and hidden UI sections are convenience only; Flask and the contract enforce access.
+
+This is a local-development MVP. It has no production email service, production identity/session deployment design, hardened public hosting, audited contract, payment refunds, or tested public-chain deployment. Local Hardhat accounts and ETH are test-only. Anyone with access to the development terminal may see OTP output. HTTPS and secure-cookie controls, persistent production storage, monitoring, backups, abuse protection, and a security review are required before public deployment. The app should remain bound to localhost during local testing.
+
+## Requirements
+
+- Windows 10/11 and PowerShell.
+- Node.js LTS and npm (the lockfile pins the JavaScript dependency tree).
+- Python 3.10 or later and `pip`.
+- MetaMask browser extension.
+- A modern browser. Camera scanning requires permission and a secure context; `localhost` is accepted by modern browsers.
+
+## Windows setup
+
+Open PowerShell and go to the project root:
 
 ```powershell
-$body = '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}'
-Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8545 -ContentType 'application/json' -Body $body
+Set-Location D:\Blockchain-Event-Ticketing
+node --version
+npm --version
+python --version
 ```
 
-The response should include `result : 0x7a69`, which is chain ID 31337 in hexadecimal. If the request cannot connect, check that the first PowerShell window is still running `npm run chain`.
-
-To stop the local blockchain, focus its PowerShell window and press `Ctrl+C`. Its in-memory chain state resets the next time it starts.
-
-## Phase 2: Smart contract
-
-The `Ticketing` contract keeps event IDs, ticket IDs, purchaser wallet addresses, authorized staff, and used-ticket status on-chain. Attendee names and email addresses are not part of the contract.
-
-After installing dependencies, compile the contract and run its automated tests:
+Install the exact JavaScript dependencies from the lockfile and create/activate a Python virtual environment:
 
 ```powershell
-npm install
-npm run compile
-npm test
-```
-
-To deploy the contract to the local node, first start `npm run chain` in one PowerShell window. In a second window, run:
-
-```powershell
-npm run deploy
-```
-
-The deploying account becomes the organizer. Local deployment is free and uses test ETH. The frontend, QR codes, and OTP flow are still out of scope.
-
-## Phase 3: Flask and SQLite backend
-
-Install the Python dependencies from the project root:
-
-```powershell
+npm ci
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
+```
+
+If PowerShell blocks virtual-environment activation, use `\.venv\Scripts\python.exe` directly for the Python commands.
+
+Create a local configuration file without overwriting an existing one:
+
+```powershell
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-Check that `TICKETING_CONTRACT_ADDRESS` in `.env` matches the address printed by `npm run deploy`. After restarting the local chain and redeploying, update this value to the newly printed address. `BLOCKCHAIN_RPC_URL` should remain `http://127.0.0.1:8545` and `BLOCKCHAIN_CHAIN_ID` should be `31337`.
-
-Create the SQLite tables:
+Edit `.env` locally. Set `BLOCKCHAIN_RPC_URL` to `http://127.0.0.1:8545`, `BLOCKCHAIN_CHAIN_ID` to `31337`, and `TICKETING_CONTRACT_ADDRESS` to the address printed by your current local deployment. Generate a fresh local OTP secret and place it in `.env` as `OTP_HASH_SECRET`:
 
 ```powershell
-python -m flask --app app init-db
+python -c "import secrets; print(secrets.token_hex(32))"
 ```
 
-Start the Flask development server:
+Do not paste secrets into source files, README, screenshots, or Git. Do not set a wallet private key for Flask; Flask does not need one.
+
+## Start the local blockchain and deploy
+
+**Terminal 1:** start a new local Hardhat node and leave it running:
 
 ```powershell
-python -m flask --app app run --debug
+Set-Location D:\Blockchain-Event-Ticketing
+npm run chain
 ```
 
-The API is available at `http://127.0.0.1:5000/events`, `http://127.0.0.1:5000/events/<event_id>`, and `http://127.0.0.1:5000/tickets/<ticket_id>`. The ticket endpoint compares SQLite purchaser/event fields with `getTicket()` on-chain and uses on-chain usage status for its check-in display. It does not return attendee names or emails. Keep this development server local until authentication and access control are added.
+The RPC endpoint is `http://127.0.0.1:8545`; the configured chain ID is `31337`. Add/switch MetaMask to the Hardhat Local network and use only the test accounts printed by Hardhat. Never use those keys on a public network.
 
-Run the backend tests with Python's built-in test runner:
-
-```powershell
-python -m unittest discover -s tests
-```
-
-The database stores uint256 event and ticket IDs as decimal text, since SQLite integers cannot represent the full Solidity uint256 range. The purchaser wallet is stored separately from the attendee's off-chain name and email. The blockchain service uses only read calls and does not load a wallet or sign transactions.
-
-## Phase 4A: Local MetaMask ticket purchases
-
-This phase requires the updated contract to be deployed to the running Hardhat node. Keep the local node running on `http://127.0.0.1:8545`. The contract ABI changed, so a Phase 2 deployment does not support purchases; deploy the updated contract:
+**Terminal 2:** compile, test, then deploy to that running node:
 
 ```powershell
-cd D:\Blockchain-Event-Ticketing
+Set-Location D:\Blockchain-Event-Ticketing
 npm run compile
 npm test
 npm run deploy
 ```
 
-Copy the new address printed by `npm run deploy` into `TICKETING_CONTRACT_ADDRESS` in `.env`. The address is public configuration. Do not add a private key to `.env` or Flask. If `.env` does not exist yet, copy `.env.example` first; do not overwrite an existing `.env`.
+Copy the newly printed deployment address into `.env` as `TICKETING_CONTRACT_ADDRESS`. A restarted Hardhat node is a new empty chain, so it requires a new deployment and matching contract address. Do not assume the example address is valid for a different node session.
 
-Install the Python dependencies and apply the database migration. The migration upgrades the existing Phase 3 database in place, preserves current event/ticket values, and allows new tickets to wait without attendee details:
+## Select and initialize a database
+
+The last successful manual dashboard testing used port 5001 with `instance/event_ticketing_current_contract_test.sqlite3`. The default port 5000 configuration uses `instance/event_ticketing.sqlite3`, whose records belong to an older contract deployment; the port 5000 issue remains unresolved. For a fresh reproducible setup, select a **new file name** so neither existing database is touched:
 
 ```powershell
-python -m pip install -r requirements.txt
+Set-Location D:\Blockchain-Event-Ticketing
+$env:DATABASE_PATH = "instance\event_ticketing_submission.sqlite3"
+python -c "import os; from pathlib import Path; p=Path(os.environ['DATABASE_PATH']); print((Path.cwd()/p).resolve() if not p.is_absolute() else p.resolve())"
+```
+
+Review the printed path and confirm that it is the new intended file before proceeding. Then initialize only that selected database:
+
+```powershell
 python -m flask --app app init-db
+```
+
+`init-db` creates a fresh schema or applies outstanding versioned migrations to the configured file. Never run it against a data-bearing database without a verified backup and a deliberate migration plan. To deliberately use the previously tested isolated database instead, set `DATABASE_PATH` to `instance\event_ticketing_current_contract_test.sqlite3`, verify the resolved path, and do not initialize it if you intend to preserve its current contents. To use the default database, clear the process override with `Remove-Item Env:DATABASE_PATH` and confirm the configured `.env` value first.
+
+## Start Flask
+
+In the same PowerShell session where `DATABASE_PATH` was selected and checked:
+
+```powershell
+python -m flask --app app run --host 127.0.0.1 --port 5001 --debug
+```
+
+Open `http://127.0.0.1:5001/`. Use the role-selection page to access Buyer, Staff, or Organizer. The buyer can browse public events and purchase with MetaMask. An attendee can claim without a wallet. Organizer and staff functions require their respective signed wallet authentication. Keep the Hardhat node running in its own terminal. To use port 5000, select and verify the intended database configuration separately; the known port 5000 database issue is not addressed here.
+
+## Tests
+
+Run from the project root:
+
+```powershell
 python -m unittest discover -s tests -v
+npm test
+node --check app/static/app.js
+git diff --check
 ```
 
-Start Flask in a second PowerShell window:
+The Python tests create temporary SQLite databases and use mocked blockchain interactions for unit coverage. The Hardhat test suite uses an isolated in-memory Hardhat network; it does not deploy to or transact against the separately running localhost node. Browser camera permissions, MetaMask confirmation/rejection behavior, and real device layouts still require manual browser testing.
 
-```powershell
-python -m flask --app app run --debug
+## Project layout
+
+```text
+contracts/Ticketing.sol                 Solidity ticketing contract
+scripts/deploy.js                       Local contract deployment script
+test/Ticketing.test.js                  Hardhat contract tests
+hardhat.config.js                       Solidity, network, and Hardhat settings
+package.json / package-lock.json        Pinned JavaScript dependencies and scripts
+requirements.txt                        Python dependencies
+app/__init__.py                         Flask setup, environment, and init-db command
+app/routes.py                           Public, buyer, attendee, organizer, and staff APIs
+app/blockchain.py                       Read-only contract access and transaction/log checks
+app/schema.sql                          Current database schema (version 4)
+app/migrations/001_*.sql ... 004_*.sql  Sequential SQLite migrations
+app/templates/index.html                Role-separated frontend markup
+app/static/app.js                       MetaMask, API, dashboard, claim, and scanner logic
+app/static/style.css                    Responsive frontend styles
+tests/test_app.py                       Flask/database/authentication/flow tests
+tests/test_blockchain.py                Blockchain helper tests using fakes/mocks
+.env.example                            Safe configuration template with placeholders
+.gitignore                              Local secrets, databases, and generated files exclusions
+README.md                               Setup and project documentation
 ```
 
-Open `http://127.0.0.1:5000`. Use a Hardhat-funded test wallet in MetaMask. The organizer must connect the same local test account that deployed the contract; use a different Hardhat test account as the buyer. The page asks MetaMask to add or switch to Hardhat Local (chain ID 31337) if needed. Use these test accounts only on the local chain; their keys must never go into Flask or source files.
+## Known limitations and future improvements
 
-The organizer form creates the event on-chain with a price in ETH (converted to wei by the browser) and a maximum capacity, then saves its display details in SQLite after Flask verifies the organizer transaction. MetaMask also signs the off-chain event metadata so another wallet cannot claim the event's display information.
+- Restarting the local Hardhat node removes its events, tickets, authorizations, and balances; local SQLite records must correspond to the active contract deployment.
+- A database from a previous contract deployment is historical data, not a source of truth for the current deployment. Keep it backed up and separate; do not reconcile deployments by matching sequential IDs alone.
+- OTP is printed to the local server terminal; integrate a verified email provider before real attendee verification.
+- Local development server settings are not production settings. Before public deployment, add HTTPS, production secret management, robust CSRF/origin protections for session-backed operations as applicable, rate limiting, operational logging without sensitive payloads, backups, monitoring, and security review.
+- Add deployment/network configuration and contract verification only after the local MVP and its data lifecycle are stable.
 
-The buyer chooses an event and quantity. MetaMask submits one `purchaseTickets` transaction with the exact native ETH total. After it is mined, Flask checks the chain ID, contract address, sender, receipt, purchase event, ticket issuance events, price, quantity, sequential ticket IDs, and each ticket's on-chain state. Flask then atomically records the verified transaction and ticket IDs. Repeating verification for the same transaction returns the existing IDs without inserting duplicate rows. Attendee names/emails are intentionally left empty for the later claim phase.
+## Suggested GitHub and ZIP contents
 
-The organizer can use the withdrawal button; MetaMask signs the organizer-only `withdraw()` call. Flask never signs transactions or handles keys.
-
-The public ticket lookup route does not return attendee names or emails. Claim/OTP, QR codes, staff check-in pages, authentication, and public deployment remain outside this phase. Keep the app local on `127.0.0.1`.
-
-## Phase 5: Claim, local OTP, and ticket QR
-
-Install the QR generator added for this phase and apply the version 2 migration. The migration preserves existing events, purchases, and ticket rows:
-
-```powershell
-cd D:\Blockchain-Event-Ticketing
-python -m pip install -r requirements.txt
-python -c "import secrets; print(secrets.token_hex(32))"
-```
-
-Copy the generated value into `.env` as `OTP_HASH_SECRET=...`. Keep it private and do not commit `.env`. Then run:
-
-```powershell
-python -m flask --app app init-db
-python -m unittest discover -s tests -v
-python -m flask --app app run --debug
-```
-
-After a purchase is verified, the purchaser signs a MetaMask message before Flask creates claim codes. The browser displays each code once; sharing it securely with the intended attendee is the purchaser's responsibility. Requesting codes again requires another purchaser signature and rotates the active codes.
-
-The attendee enters the ticket ID, claim code, name, and email on the app page. For this local-only version, Flask prints the short-lived OTP to its terminal without printing attendee details. The attendee enters the OTP in the page; successful verification stores the name and email in SQLite and returns a QR image. The QR contains only a random token; SQLite stores only the token hash. The attendee can reveal the token on their claim page for the staff manual-entry fallback. Names, emails, claim codes, OTPs, and QR tokens are not stored on-chain.
-
-OTP codes expire after five minutes, permit five attempts, and can be requested at most three times per hour with a 60-second resend cooldown. A resend replaces the previous OTP. The OTP hash is keyed with `OTP_HASH_SECRET`; restarting Flask with a different secret invalidates pending challenges. This local terminal OTP is not actual email verification.
-
-## Phase 6: Staff QR scan and check-in
-
-The version 3 migration adds short-lived, single-use wallet challenges and staff sessions. Apply it without deleting or recreating the database:
-
-```powershell
-cd D:\Blockchain-Event-Ticketing
-python -m flask --app app init-db
-```
-
-To authorize a staff wallet, connect the organizer account in MetaMask, enter the staff wallet address in the organizer section, and choose **Authorize staff wallet**. MetaMask sends the organizer-only `authorizeStaff` transaction. The staff member then connects that wallet in the staff section and signs a one-time message. Flask recovers the signer from the signature, checks `authorizedStaff` on the configured contract, and issues a ten-minute session token. The browser keeps that token in memory; SQLite stores only its hash. Staff authorization is checked again on every scan.
-
-After staff sign-in, start the camera or paste a QR token into the manual field. Flask hashes the token, finds the ticket, and checks the attendee claim, event, purchaser, and unused status against SQLite and the contract. It returns the attendee name and minimum event/ticket details only to the authenticated staff session. Staff should compare the attendee's identity in person, then press **Confirm on-chain check-in** and approve the `checkIn(ticketId)` transaction in MetaMask. The contract remains the final authority and rejects unauthorized staff or a second check-in. The interface reports success only after the transaction confirms and a fresh contract read reports the ticket as used.
-
-The camera scanner is the pinned `@zxing/browser` package, served from the local project rather than a CDN. Camera access requires the browser's permission; `localhost` is treated as a secure local origin by modern browsers. If the camera is unavailable or permission is denied, staff can paste the QR token manually. No attendee application is required.
-
-The test suite uses temporary databases and simulated signatures. It does not send a check-in transaction for the real ticket 1. The staff scanner requires manual browser testing with a separate test ticket before a live check-in; camera permission, device behavior, and MetaMask prompts cannot be fully exercised in the automated tests.
+Include source code, tests, migrations, `README.md`, `.gitignore`, `.env.example`, `package.json`, `package-lock.json`, and `requirements.txt`. Exclude `.env`, SQLite databases and backups, private keys, local Hardhat state, `node_modules`, Python virtual environments, and generated Hardhat artifacts/cache. The `.gitignore` is intended to enforce these exclusions, but check `git status` before staging or creating a ZIP.
